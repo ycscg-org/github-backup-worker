@@ -1,10 +1,22 @@
-// GitHub Backup Worker v2.22 i18n版 - 独立字典文件 + 相对导入 + 后端错误码 + 所有换行正确转义
-import { dict } from './i18n.js'; // 👈 只 import 字典对象，t/setLang 留给前端去实现
-
+// GitHub Backup Worker v2.24 i18n版
+import { dict } from './i18n.js'; 
+const WORKER_VERSION = '2.24'; 
 var BACKUP_RETAIN_COUNT_DEFAULT = 5;
-var BACKUP_FAILED_RETAIN_COUNT_DEFAULT = 10; // 失败记录默认保留10条
+var BACKUP_MIN_RETAIN_COUNT_DEFAULT = 5;
+var BACKUP_FAILED_RETAIN_COUNT_DEFAULT = 10; 
 
 // ---------- 工具 ----------
+function getGithubToken(env, owner) {
+  if (!env.GITHUB_TOKEN_ORG) {
+    return env.GITHUB_TOKEN;
+  }
+  const orgs = (env.GITHUB_ORG_NAMES || "").split(",").map(s => s.trim().toLowerCase());
+  if (orgs.includes(owner.toLowerCase())) {
+    return env.GITHUB_TOKEN_ORG;
+  }
+  return env.GITHUB_TOKEN;
+}
+
 function timingSafeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const enc = new TextEncoder();
@@ -28,6 +40,32 @@ async function getRetainCount(env) {
     console.warn("读取保留数量设置失败，使用默认值:", e);
   }
   return BACKUP_RETAIN_COUNT_DEFAULT;
+}
+
+async function getWormLockDays(env) {
+  try {
+    const setting = await env.DB.prepare("SELECT value FROM settings WHERE key = 'worm_lock_days'").first();
+    if (setting && setting.value !== undefined) {
+      const val = parseInt(setting.value, 10);
+      if (Number.isFinite(val) && val >= 0) return val;
+    }
+  } catch (e) {}
+  return 0; 
+}
+
+async function getMinRetainCount(env) {
+  let m = BACKUP_MIN_RETAIN_COUNT_DEFAULT;
+  try {
+    const setting = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_min_retain_count'").first();
+    if (setting && setting.value !== undefined) {
+      const val = parseInt(setting.value, 10);
+      if (Number.isFinite(val) && val >= 1) m = val;
+    }
+  } catch (e) {
+    console.warn("读取最少保留数量设置失败，使用默认值 5:", e);
+  }
+  const n = await getRetainCount(env);
+  return m > n ? n : m; 
 }
 
 async function getFailedRetainCount(env) {
@@ -75,57 +113,30 @@ var index_default = {
     const url = new URL(request.url);
     const { pathname } = url;
 
-    if (pathname === "/webhook" && request.method === "POST") {
-      return await handleWebhook(request, env, ctx);
-    }
-    if (pathname === "/login" && request.method === "POST") {
-      return await handleLogin(request, env);
-    }
+    if (pathname === "/webhook" && request.method === "POST") return await handleWebhook(request, env, ctx);
+    if (pathname === "/login" && request.method === "POST") return await handleLogin(request, env);
     if (pathname === "/logout" && request.method === "POST") {
       return new Response(null, {
         status: 204,
         headers: { "Set-Cookie": "session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" }
       });
     }
-    if (pathname === "/" || pathname === "/admin") {
-      return await handleAdminUI(request, env);
-    }
-    if (pathname === "/api/logs" && request.method === "GET") {
-      return await handleGetLogs(request, env);
-    }
-    if (pathname === "/api/backup/download" && request.method === "GET") {
-      return await handleDownloadBackup(request, env);
-    }
-    if (pathname === "/api/backup/delete" && request.method === "DELETE") {
-      return await handleDeleteBackup(request, env);
-    }
-    if (pathname === "/api/backup/trigger" && request.method === "POST") {
-      return await handleTriggerBackup(request, env, ctx);
-    }
-    if (pathname === "/api/backup/trigger-status" && request.method === "GET") {
-      return await handleTriggerStatus(request, env);
-    }
-    if (pathname === "/api/backup/sync-org" && request.method === "POST") {
-      return await handleSyncOrg(request, env, ctx);
-    }
-    if (pathname === "/api/backup/sync-status" && request.method === "GET") {
-      return await handleSyncStatus(request, env);
-    }
-    if (pathname === "/api/backup/cleanup-count" && request.method === "POST") {
-      return await handleCountCleanup(request, env);
-    }
-    if (pathname === "/api/backup/cleanup" && request.method === "POST") {
-      return await handleCleanupBackups(request, env, ctx);
-    }
-    if (pathname === "/api/backup/cleanup-status" && request.method === "GET") {
-      return await handleCleanupStatus(request, env);
-    }
-    if (pathname === "/api/settings" && request.method === "GET") {
-      return await handleGetSettings(request, env);
-    }
-    if (pathname === "/api/settings" && request.method === "POST") {
-      return await handleSaveSettings(request, env);
-    }
+    if (pathname === "/" || pathname === "/admin") return await handleAdminUI(request, env);
+    if (pathname === "/api/logs" && request.method === "GET") return await handleGetLogs(request, env);
+    if (pathname === "/api/backup/download" && request.method === "GET") return await handleDownloadBackup(request, env);
+    if (pathname === "/api/backup/delete" && request.method === "DELETE") return await handleDeleteBackup(request, env);
+    if (pathname === "/api/backup/trigger" && request.method === "POST") return await handleTriggerBackup(request, env, ctx);
+    if (pathname === "/api/backup/trigger-status" && request.method === "GET") return await handleTriggerStatus(request, env);
+    if (pathname === "/api/backup/sync-org" && request.method === "POST") return await handleSyncOrg(request, env, ctx);
+    if (pathname === "/api/backup/sync-status" && request.method === "GET") return await handleSyncStatus(request, env);
+    if (pathname === "/api/backup/cleanup-count" && request.method === "POST") return await handleCountCleanup(request, env);
+    if (pathname === "/api/backup/cleanup" && request.method === "POST") return await handleCleanupBackups(request, env, ctx);
+    if (pathname === "/api/backup/cleanup-status" && request.method === "GET") return await handleCleanupStatus(request, env);
+    if (pathname === "/api/settings" && request.method === "GET") return await handleGetSettings(request, env);
+    if (pathname === "/api/settings" && request.method === "POST") return await handleSaveSettings(request, env);
+    if (pathname === "/api/settings/check-space" && request.method === "POST") return await handleCheckSpace(request, env);
+    if (pathname === "/api/backup/audit" && request.method === "POST") return await handleAuditBackups(request, env);
+
     return new Response("Not Found", { status: 404 });
   }
 };
@@ -134,71 +145,54 @@ var index_default = {
 async function handleLogin(request, env) {
   const body = await parseJson(request);
   if (!body || typeof body.password !== "string") {
-    return new Response(JSON.stringify({ success: false, errorCode: 'errMissingPassword' }),
-      { status: 400, headers: { "Content-Type": "application/json" } });
+    return Response.json({ success: false, errorCode: 'errMissingPassword' }, { status: 400 });
   }
   if (!env.ADMIN_PASSWORD || !timingSafeEqual(body.password, env.ADMIN_PASSWORD)) {
-    return new Response(JSON.stringify({ success: false, errorCode: 'errPasswordWrong' }),
-      { status: 401, headers: { "Content-Type": "application/json" } });
+    return Response.json({ success: false, errorCode: 'errPasswordWrong' }, { status: 401 });
   }
-  return new Response(JSON.stringify({ success: true }),
-    {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "Set-Cookie": sessionCookie(env.ADMIN_PASSWORD)
-      }
-    });
+  return new Response(JSON.stringify({ success: true }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Set-Cookie": sessionCookie(env.ADMIN_PASSWORD)
+    }
+  });
 }
 
 // ---------- Webhook ----------
 async function handleWebhook(request, env, ctx) {
   const event = request.headers.get("X-GitHub-Event");
-  if (event && event !== "push") {
-    return new Response("Ignored event", { status: 200 });
-  }
+  if (event && event !== "push") return new Response("Ignored event", { status: 200 });
 
   const raw = await request.text();
   const sigHeader = request.headers.get("X-Hub-Signature-256") || "";
-  if (!env.WEBHOOK_SECRET || !sigHeader.startsWith("sha256=")) {
-    return new Response("Missing signature", { status: 401 });
-  }
+  if (!env.WEBHOOK_SECRET || !sigHeader.startsWith("sha256=")) return new Response("Missing signature", { status: 401 });
+  
   const expected = await hmacSha256Hex(env.WEBHOOK_SECRET, raw);
-  if (!timingSafeEqual(sigHeader.slice(7), expected)) {
-    return new Response("Invalid signature", { status: 401 });
-  }
+  if (!timingSafeEqual(sigHeader.slice(7), expected)) return new Response("Invalid signature", { status: 401 });
 
   let body;
   try { body = JSON.parse(raw); } catch { return new Response("Invalid JSON", { status: 400 }); }
 
-  if (body.deleted) return new Response("Ignored: branch deleted", { status: 200 });
-  if (!body.ref || !body.ref.startsWith("refs/heads/")) {
-    return new Response("Ignored: non-branch ref", { status: 200 });
-  }
-  if (!body.repository || !body.repository.name || !body.repository.owner) {
-    return new Response("Missing repo info", { status: 400 });
-  }
+  if (body.deleted || !body.ref || !body.ref.startsWith("refs/heads/")) return new Response("Ignored", { status: 200 });
+  if (!body.repository || !body.repository.name || !body.repository.owner) return new Response("Missing repo info", { status: 400 });
 
   const branch = body.ref.slice("refs/heads/".length);
   const repoName = body.repository.name;
   const owner = body.repository.owner.login;
-  const cloneUrl = body.repository.clone_url;
 
-  console.log(`Triggering backup for ${owner}/${repoName}@${branch}`);
-  ctx.waitUntil(performBackup(env, owner, repoName, branch, cloneUrl));
+  ctx.waitUntil(performBackup(env, owner, repoName, branch, ""));
   return new Response("Backup triggered", { status: 200 });
 }
 
 async function hmacSha256Hex(secret, data) {
   const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
-  );
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, enc.encode(data));
   return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ---------- 单库备份状态查询 ----------
+// ---------- 状态查询 ----------
 async function handleTriggerStatus(request, env) {
   if (!isAuthed(request, env)) return Response.json({ status: "error", errorCode: "errUnauthorized" }, { status: 401 });
   if (!env.KV) return Response.json({ status: "error", errorCode: "errKvNotBound" }, { status: 500 });
@@ -206,20 +200,92 @@ async function handleTriggerStatus(request, env) {
   const result = await env.KV.get('manual_backup_result');
   if (!result) return Response.json({ status: 'pending' });
   
-  await env.KV.delete('manual_backup_result');
-  return Response.json(JSON.parse(result));
+  const parsed = JSON.parse(result);
+  if (parsed.status === 'done' || parsed.status === 'error') await env.KV.delete('manual_backup_result');
+  return Response.json(parsed);
+}
+
+async function handleSyncStatus(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ status: "error", errorCode: "errUnauthorized" }, { status: 401 });
+  if (!env.KV) return Response.json({ status: "error", errorCode: "errKvNotBound" }, { status: 500 });
+  
+  const result = await env.KV.get('sync_result');
+  if (!result) return Response.json({ status: 'pending' });
+  
+  const parsed = JSON.parse(result);
+  if (parsed.status === 'done' || parsed.status === 'error') await env.KV.delete('sync_result');
+  return Response.json(parsed);
+}
+
+async function handleCleanupStatus(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ status: "error", errorCode: "errUnauthorized" }, { status: 401 });
+  if (!env.KV) return Response.json({ status: "error", errorCode: "errKvNotBoundCleanup" }, { status: 500 });
+  
+  const result = await env.KV.get('cleanup_result');
+  if (!result) return Response.json({ status: 'pending' });
+  
+  const parsed = JSON.parse(result);
+  if (parsed.status === 'done' || parsed.status === 'error') await env.KV.delete('cleanup_result');
+  return Response.json(parsed);
+}
+
+// ---------- 巡检 ----------
+async function handleAuditBackups(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
+  try {
+    const { results } = await env.DB.prepare("SELECT id, repo_name, branch, file_name, created_at FROM backups WHERE status IN ('done','success')").all();
+    let missingCount = 0; let recoveredCount = 0; let deletedCount = 0;
+
+    for (const row of results) {
+      const file = await env.BUCKET.head(row.file_name);
+      if (!file) {
+        missingCount++;
+        const latestBackup = await env.DB.prepare(
+          "SELECT id, file_name FROM backups WHERE repo_name = ? AND branch = ? AND status IN ('done','success') AND id != ? ORDER BY created_at DESC LIMIT 1"
+        ).bind(row.repo_name, row.branch, row.id).first();
+
+        let safeToDelete = false;
+        if (latestBackup) {
+          const latestFile = await env.BUCKET.head(latestBackup.file_name);
+          if (latestFile) safeToDelete = true;
+        }
+
+        if (!safeToDelete) {
+          const [owner, repoName] = row.repo_name.split('/');
+          try {
+            const backupResult = await performBackup(env, owner, repoName, row.branch, "");
+            if (backupResult.status === 'done') {
+              recoveredCount++;
+              safeToDelete = true; 
+            } else {
+              // 👇 补备失败时，把具体的错误信息记录下来
+              console.warn(`[巡检] 补备失败 ${row.repo_name}: ${backupResult.message}`);
+            }
+          } catch (e) {
+            console.error(`[巡检] 补备异常: ${row.repo_name}`, e);
+          }
+        }
+
+        if (safeToDelete) {
+          await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
+          deletedCount++;
+        }
+      }
+    }
+    return Response.json({ success: true, errorCode: "auditComplete", params: { missing: missingCount, recovered: recoveredCount, deleted: deletedCount } });
+  } catch (e) {
+    return Response.json({ success: false, message: e.message }, { status: 500 });
+  }
 }
 
 // ---------- 手动备份 ----------
 async function handleTriggerBackup(request, env, ctx) {
-  if (!isAuthed(request, env)) {
-    return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
-  }
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     const body = await parseJson(request);
     const repoFullName = (body.repo || "").trim();
     const branch = (body.branch || "").trim();
-    const force = body.force === true; // 👈 新增：接收 force 参数
+    const force = body.force === true;
 
     if (!repoFullName || !repoFullName.includes("/")) {
       return Response.json({ success: false, errorCode: "errRepoFormat" }, { status: 400 });
@@ -230,59 +296,61 @@ async function handleTriggerBackup(request, env, ctx) {
       return Response.json({ success: false, errorCode: "errRepoFormat" }, { status: 400 });
     }
 
-    // 校验仓库存在并获取默认分支
+    // 👇 前置拦截：只拦截因用户输入错误导致的 404，放行系统级故障（如 401）
     const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
       headers: {
-        "Authorization": `token ${env.GITHUB_TOKEN}`,
+        "Authorization": `token ${getGithubToken(env, owner)}`,
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "github-backup-worker-cloudflare"
       }
     });
 
     if (repoRes.status === 404) {
+      // 仓库不存在或没权限，直接弹窗，不落库
       return Response.json({ 
         success: false, 
         errorCode: 'errRepoNotFoundMsg', 
-        params: { repo: `${owner}/${repoName}` },
-        message: `仓库 "${owner}/${repoName}" 不存在，请检查拼写` // 兜底给前端一个 message
+        params: { repo: `${owner}/${repoName}` } 
       }, { status: 404 });
     }
-    if (!repoRes.ok) {
-      return Response.json({ success: false, message: `GitHub API 错误: ${repoRes.status}` }, { status: 500 });
-    }
+    // 如果不是 404，哪怕是 401 (Token过期)、403 (限流)、500 (GitHub宕机)，都往下放行！
+    // 让 performBackup 去处理并落库。
 
-    const repoInfo = await repoRes.json();
-    const actualBranch = branch || repoInfo.default_branch;
+    let actualBranch = branch || "main";
+    if (repoRes.ok) {
+      // 如果能拿到返回，顺便解析一下真实的默认分支，这是最精确的
+      const repoInfo = await repoRes.json();
+      actualBranch = branch || repoInfo.default_branch;
+      
+      // 如果不需要强制备份，检查一下是否有最新的，有就弹窗让用户确认
+      if (!force) {
+        const existing = await env.DB.prepare(
+          "SELECT created_at FROM backups WHERE repo_name = ? AND status IN ('done','success') ORDER BY created_at DESC LIMIT 1"
+        ).bind(`${owner}/${repoName}`).first();
 
-    // 👇 新增：检查现有备份记录，如果有最新且未强制覆盖，返回 needConfirm
-    if (!force) {
-      const existing = await env.DB.prepare(
-        "SELECT created_at FROM backups WHERE repo_name = ? AND status IN ('done','success') ORDER BY created_at DESC LIMIT 1"
-      ).bind(`${owner}/${repoName}`).first();
-
-      if (existing) {
-        const lastBackupTime = new Date(existing.created_at).getTime();
-        const repoPushedAt = new Date(repoInfo.pushed_at).getTime();
-        if (lastBackupTime >= repoPushedAt) {
-          return Response.json({ 
-            success: true, 
-            needConfirm: true, 
-            actualRepo: `${owner}/${repoName}`,
-            actualBranch: actualBranch
-          });
+        if (existing) {
+          const lastBackupTime = new Date(existing.created_at).getTime();
+          const repoPushedAt = new Date(repoInfo.pushed_at).getTime();
+          if (lastBackupTime >= repoPushedAt) {
+            return Response.json({ 
+              success: true, 
+              needConfirm: true, 
+              actualRepo: `${owner}/${repoName}`,
+              actualBranch: actualBranch
+            });
+          }
         }
       }
     }
 
-    // 先写入pending状态
     if (env.KV) {
       await env.KV.delete('manual_backup_result');
       await env.KV.put('manual_backup_result', JSON.stringify({ status: 'pending' }), { expirationTtl: 300 });
     }
 
-    // 异步执行备份
     ctx.waitUntil((async () => {
       try {
+        // 交给内部去处理 401，内部 catch 会写入 D1
         const result = await performBackup(env, owner, repoName, actualBranch, "");
         if (env.KV) {
           await env.KV.put('manual_backup_result', JSON.stringify({
@@ -297,457 +365,243 @@ async function handleTriggerBackup(request, env, ctx) {
       } catch (e) {
         console.error("手动备份失败:", e);
         if (env.KV) {
-          await env.KV.put('manual_backup_result', JSON.stringify({
-            status: 'error',
-            message: e.message
-          }), { expirationTtl: 300 });
+          await env.KV.put('manual_backup_result', JSON.stringify({ status: 'error', message: e.message }), { expirationTtl: 300 });
         }
       }
     })());
 
-    return Response.json({ 
-      success: true, 
-      branch: actualBranch, 
-      kv: !!env.KV 
-    });
+    return Response.json({ success: true, branch: actualBranch, kv: !!env.KV });
   } catch (e) {
     return Response.json({ success: false, message: e.message }, { status: 500 });
   }
 }
 
 // ---------- 组织全量备份 ----------
-async function handleSyncStatus(request, env) {
-  if (!isAuthed(request, env)) return Response.json({ status: "error", errorCode: "errUnauthorized" }, { status: 401 });
-  if (!env.KV) return Response.json({ status: "error", errorCode: "errKvNotBound" }, { status: 500 });
-  
-  const result = await env.KV.get('sync_result');
-  if (!result) return Response.json({ status: 'pending' });
-  
-  await env.KV.delete('sync_result');
-  return Response.json(JSON.parse(result));
-}
-
 async function handleSyncOrg(request, env, ctx) {
-  if (!isAuthed(request, env)) {
-    return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
-  }
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     const body = await parseJson(request);
     const orgName = (body.org || "").trim();
     const limit = parseInt(body.limit, 10) || 10; 
 
-    if (!orgName) {
-      return Response.json({ success: false, errorCode: "errInputOrgName" }, { status: 400 });
-    }
+    if (!orgName) return Response.json({ success: false, errorCode: "errInputOrgName" }, { status: 400 });
 
     const checkRes = await fetch(`https://api.github.com/orgs/${orgName}/repos?per_page=1`, {
-      headers: {
-        "Authorization": `token ${env.GITHUB_TOKEN}`,
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "github-backup-worker-cloudflare"
-      }
+      headers: { "Authorization": `token ${getGithubToken(env, orgName)}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
     });
 
-    if (checkRes.status === 404) {
-      return Response.json({ 
-        success: false, 
-        errorCode: 'errOrgNotFoundMsg', 
-        params: { org: orgName },
-        message: `组织 "${orgName}" 不存在，请检查拼写`
-      }, { status: 404 });
-    }
-    if (!checkRes.ok && checkRes.status !== 403) {
-       return Response.json({ success: false, message: `GitHub API 错误: ${checkRes.status}` }, { status: 500 });
-    }
+    if (checkRes.status === 404) return Response.json({ success: false, errorCode: 'errOrgNotFoundMsg', params: { org: orgName } }, { status: 404 });
+    if (!checkRes.ok && checkRes.status !== 403) return Response.json({ success: false, message: `GitHub API error: ${checkRes.status}` }, { status: 500 });
 
-    // 先写入pending状态
     if (env.KV) {
       await env.KV.delete('sync_result');
       await env.KV.put('sync_result', JSON.stringify({ status: 'pending' }), { expirationTtl: 300 });
     }
 
     ctx.waitUntil(performOrgSync(env, orgName, limit));
-    return Response.json({ success: true, message: `已提交 ${orgName} 的全量备份任务（单次上限 ${limit} 个），请稍候等待完成` });
+    return Response.json({ success: true, message: `Task submitted for ${orgName}` });
   } catch (e) {
     return Response.json({ success: false, message: e.message }, { status: 500 });
   }
 }
 
 async function performOrgSync(env, orgName, limit) {
-  let successCount = 0;
-  let failedCount = 0;
-  let skipped = 0;
+  let successCount = 0; let failedCount = 0; let skipped = 0;
   try {
-    // 循环前先检查熔断
-    const pauseCheckStart = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
-    if (pauseCheckStart && pauseCheckStart.value === 'true') {
-      throw new Error("备份已被熔断，任务终止");
-    }
+    if ((await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first())?.value === 'true') throw new Error("errTaskTerminated");
 
     const res = await fetch(`https://api.github.com/orgs/${orgName}/repos?per_page=100&sort=updated`, {
-      headers: {
-        "Authorization": `token ${env.GITHUB_TOKEN}`,
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "github-backup-worker-cloudflare"
-      }
+      headers: { "Authorization": `token ${getGithubToken(env, orgName)}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
     });
 
-    if (!res.ok) throw new Error(`获取组织仓库列表失败: ${res.status} ${res.statusText}`);
+    if (!res.ok) throw new Error(`errOrgFetchFailed|${res.status}|${res.statusText}`);
     const repos = await res.json();
     
     for (const repo of repos) {
-      // 循环中每次都检查熔断
-      const pauseCheck = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
-      if (pauseCheck && pauseCheck.value === 'true') {
-        throw new Error("备份中途因 R2 存储空间不足被熔断");
-      }
+      if ((await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first())?.value === 'true') throw new Error("errTaskAborted");
+      if (successCount + failedCount >= limit) break; 
 
-      if (successCount + failedCount >= limit) {
-        console.log(`已达到单次备份上限 ${limit} 个，停止执行`);
-        break; 
-      }
-
-      const existing = await env.DB.prepare(
-        "SELECT created_at FROM backups WHERE repo_name = ? AND status IN ('done','success') ORDER BY created_at DESC LIMIT 1"
-      ).bind(repo.full_name).first();
-
-      let needsBackup = false;
-      if (!existing) {
-        needsBackup = true;
-      } else {
+      const existing = await env.DB.prepare("SELECT created_at FROM backups WHERE repo_name = ? AND status IN ('done','success') ORDER BY created_at DESC LIMIT 1").bind(repo.full_name).first();
+      if (existing) {
         const lastBackupTime = new Date(existing.created_at).getTime();
         const repoPushedAt = new Date(repo.pushed_at).getTime();
-        if (lastBackupTime < repoPushedAt) {
-          needsBackup = true; 
-        }
+        if (lastBackupTime >= repoPushedAt) { skipped++; continue; }
       }
 
-      if (!needsBackup) {
-        skipped++;
-        continue; 
-      }
-
-      console.log(`[${successCount + failedCount + 1}/${limit}] 触发备份: ${repo.full_name} (${repo.default_branch})`);
       try {
         const result = await performBackup(env, repo.owner.login, repo.name, repo.default_branch || "main", repo.clone_url);
-        if (result.status === 'done') {
-          successCount++;
-        } else {
-          failedCount++;
-        }
-      } catch (e) {
-        console.error(`备份 ${repo.full_name} 失败:`, e);
-        failedCount++;
-      }
+        if (result.status === 'done') successCount++; else failedCount++;
+      } catch (e) { failedCount++; }
     }
 
-    console.log(`组织备份任务结束。成功 ${successCount} 个，失败 ${failedCount} 个，跳过了 ${skipped} 个已备份仓库。`);
-
-    // 检查是否因为空间不足被熔断
-    const pauseState = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
-    if (pauseState && pauseState.value === 'true') {
-      if (env.KV) {
-        await env.KV.put('sync_result', JSON.stringify({ 
-          status: 'error', 
-          errorCode: 'errSyncAbortedMsg',
-          params: { success: successCount, failed: failedCount }
-        }), { expirationTtl: 300 });
-      }
+    if ((await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first())?.value === 'true') {
+      if (env.KV) await env.KV.put('sync_result', JSON.stringify({ status: 'error', errorCode: 'errSyncAbortedMsg', params: { success: successCount, failed: failedCount } }), { expirationTtl: 300 });
       return;
     }
 
-    if (env.KV) {
-      await env.KV.put('sync_result', JSON.stringify({ 
-        status: 'done', 
-        successCount: successCount,
-        failedCount: failedCount,
-        skipped: skipped,
-        total: successCount + failedCount,
-        org: orgName 
-      }), { expirationTtl: 300 });
-    }
+    if (env.KV) await env.KV.put('sync_result', JSON.stringify({ status: 'done', successCount, failedCount, skipped, total: successCount + failedCount, org: orgName }), { expirationTtl: 300 });
   } catch (e) {
     console.error("全量备份组织失败:", e);
+    
+    let errCode = e.message;
+    // 👇 如果是拉取列表失败（包含状态码），直接原样拼接
+    if (errCode.startsWith('errOrgFetchFailed|')) {
+      const parts = errCode.split('|');
+      errCode = `获取组织仓库列表失败: ${parts[1]} ${parts[2]}`;
+    }
+
+    // 1. 写入 D1 数据库
+    try {
+      await env.DB.prepare(
+        "INSERT INTO backups (repo_name, branch, file_name, file_size, status, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).bind(`[组织全量] ${orgName}`, "-", "-", 0, "error", errCode, new Date().toISOString()).run();
+    } catch (dbErr) {
+      console.error("组织失败信息落库失败:", dbErr);
+    }
+
+    // 2. 写入 KV 让前端弹窗展示
     if (env.KV) {
       await env.KV.put('sync_result', JSON.stringify({ 
         status: 'error', 
-        message: e.message + "，已成功备份 " + successCount + " 个，失败 " + failedCount + " 个"
+        message: `备份任务失败：${errCode}，已成功备份 ${successCount} 个，失败 ${failedCount} 个`
       }), { expirationTtl: 300 });
     }
   }
-}
-
-// ---------- 备份清理任务状态查询 ----------
-async function handleCleanupStatus(request, env) {
-  if (!isAuthed(request, env)) return Response.json({ status: "error", errorCode: "errUnauthorized" }, { status: 401 });
-  if (!env.KV) return Response.json({ status: "error", errorCode: "errKvNotBoundCleanup" }, { status: 500 });
-  
-  const result = await env.KV.get('cleanup_result');
-  if (!result) return Response.json({ status: 'pending' });
-  
-  await env.KV.delete('cleanup_result');
-  return Response.json(JSON.parse(result));
 }
 
 // ---------- 统计待清理备份数量 ----------
 async function handleCountCleanup(request, env) {
-  if (!isAuthed(request, env)) {
-    return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
-  }
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     const body = await parseJson(request);
     const newRetainCount = parseInt(body.backup_retain_count, 10);
     const newFailedRetainCount = parseInt(body.backup_failed_retain_count, 10);
+    if (!Number.isFinite(newRetainCount) || newRetainCount < 1) return Response.json({ success: false, errorCode: "errValidRetain" }, { status: 400 });
+    if (!Number.isFinite(newFailedRetainCount) || newFailedRetainCount < 0) return Response.json({ success: false, errorCode: "errValidFailedRetain" }, { status: 400 });
+
+    const { results: successToDelete } = await env.DB.prepare(`WITH RankedBackups AS (SELECT id, file_name, ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn FROM backups WHERE status IN ('done','success')) SELECT COUNT(*) as count FROM RankedBackups WHERE rn > ?`).bind(newRetainCount).all();
     
-    if (!Number.isFinite(newRetainCount) || newRetainCount < 1) {
-      return Response.json({ success: false, errorCode: "errValidRetain" }, { status: 400 });
-    }
-    if (!Number.isFinite(newFailedRetainCount) || newFailedRetainCount < 0) {
-      return Response.json({ success: false, errorCode: "errValidFailedRetain" }, { status: 400 });
-    }
-
-    // 查询超出保留数量的成功备份总数
-    const { results: successToDelete } = await env.DB.prepare(`
-      WITH RankedBackups AS (
-        SELECT id, file_name,
-               ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn
-        FROM backups
-        WHERE status IN ('done','success')
-      )
-      SELECT COUNT(*) as count FROM RankedBackups WHERE rn > ?
-    `).bind(newRetainCount).all();
-
-    // 查询超出保留数量的失败记录总数
     let failedDeleteCount = 0;
     if (newFailedRetainCount === 0) {
-      // 设为0时删除所有失败记录
-      const { results: failedCount } = await env.DB.prepare(`
-        SELECT COUNT(*) as count FROM backups WHERE status IN ('error','failed')
-      `).all();
+      const { results: failedCount } = await env.DB.prepare(`SELECT COUNT(*) as count FROM backups WHERE status IN ('error','failed')`).all();
       failedDeleteCount = failedCount[0]?.count || 0;
     } else {
-      // 按仓库和分支分组，超出数量的删除
-      const { results: failedToDelete } = await env.DB.prepare(`
-        WITH RankedFailed AS (
-          SELECT id,
-                 ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn
-          FROM backups
-          WHERE status IN ('error','failed')
-        )
-        SELECT COUNT(*) as count FROM RankedFailed WHERE rn > ?
-      `).bind(newFailedRetainCount).all();
+      const { results: failedToDelete } = await env.DB.prepare(`WITH RankedFailed AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn FROM backups WHERE status IN ('error','failed')) SELECT COUNT(*) as count FROM RankedFailed WHERE rn > ?`).bind(newFailedRetainCount).all();
       failedDeleteCount = failedToDelete[0]?.count || 0;
     }
 
     const successDeleteCount = successToDelete[0]?.count || 0;
-    const totalDeleteCount = successDeleteCount + failedDeleteCount;
-    return Response.json({ 
-      success: true, 
-      successDeleteCount,
-      failedDeleteCount,
-      deleteCount: totalDeleteCount,
-      willCleanup: totalDeleteCount > 0
-    });
+    return Response.json({ success: true, successDeleteCount, failedDeleteCount, deleteCount: successDeleteCount + failedDeleteCount, willCleanup: (successDeleteCount + failedDeleteCount) > 0 });
   } catch (e) {
-    console.error("统计待清理备份失败:", e);
     return Response.json({ success: false, message: e.message }, { status: 500 });
   }
 }
 
-// ---------- 执行批量清理旧备份 ----------
+// ---------- 执行批量清理 ----------
 async function handleCleanupBackups(request, env, ctx) {
-  if (!isAuthed(request, env)) {
-    return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
-  }
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     const body = await parseJson(request);
     const newRetainCount = parseInt(body.backup_retain_count, 10);
     const newFailedRetainCount = parseInt(body.backup_failed_retain_count, 10);
+    let newMinRetainCount = parseInt(body.backup_min_retain_count, 10);
+    if (!Number.isFinite(newMinRetainCount) || newMinRetainCount < 1) newMinRetainCount = 1;
+    if (newMinRetainCount > newRetainCount) newMinRetainCount = newRetainCount;
     
-    if (!Number.isFinite(newRetainCount) || newRetainCount < 1) {
-      return Response.json({ success: false, errorCode: "errValidRetain" }, { status: 400 });
-    }
-    if (!Number.isFinite(newFailedRetainCount) || newFailedRetainCount < 0) {
-      return Response.json({ success: false, errorCode: "errValidFailedRetain" }, { status: 400 });
-    }
+    if (!Number.isFinite(newRetainCount) || newRetainCount < 1) return Response.json({ success: false, errorCode: "errValidRetain" }, { status: 400 });
+    if (!Number.isFinite(newFailedRetainCount) || newFailedRetainCount < 0) return Response.json({ success: false, errorCode: "errValidFailedRetain" }, { status: 400 });
 
-    // 先写入pending状态
     if (env.KV) {
       await env.KV.delete('cleanup_result');
       await env.KV.put('cleanup_result', JSON.stringify({ status: 'pending' }), { expirationTtl: 600 });
     }
-
-    // 异步执行清理任务
-    ctx.waitUntil(performCleanupBackups(env, newRetainCount, newFailedRetainCount));
-    
-    return Response.json({ 
-      success: true, 
-      errorCode: "errCleanupSubmitted",
-      kv: !!env.KV
-    });
+    ctx.waitUntil(performCleanupBackups(env, newRetainCount, newFailedRetainCount, newMinRetainCount));
+    return Response.json({ success: true, errorCode: "errCleanupSubmitted", kv: !!env.KV });
   } catch (e) {
-    console.error("提交清理任务失败:", e);
     return Response.json({ success: false, message: e.message }, { status: 500 });
   }
 }
 
-async function performCleanupBackups(env, retainCount, failedRetainCount) {
-  let deletedSuccessCount = 0;
-  let deletedFailedCount = 0;
-  let failedCount = 0;
-  let errorMsg = "";
+async function performCleanupBackups(env, retainCount, failedRetainCount, minRetainCount) {
+  let deletedSuccessCount = 0; let deletedFailedCount = 0; let failedCount = 0; let errorMsg = "";
   try {
-    // 先保存新的保留数量到设置
-    await env.DB.prepare(
-      "INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_retain_count', ?)"
-    ).bind(retainCount.toString()).run();
-    await env.DB.prepare(
-      "INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_failed_retain_count', ?)"
-    ).bind(failedRetainCount.toString()).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_retain_count', ?)").bind(retainCount.toString()).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_min_retain_count', ?)").bind(minRetainCount.toString()).run(); 
+    await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_failed_retain_count', ?)").bind(failedRetainCount.toString()).run();
 
-    // ========== 清理成功备份 ==========
-    const { results: successToDelete } = await env.DB.prepare(`
-      WITH RankedBackups AS (
-        SELECT id, file_name, file_size,
-               ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn
-        FROM backups
-        WHERE status IN ('done','success')
-      )
-      SELECT id, file_name FROM RankedBackups WHERE rn > ? ORDER BY rn ASC
-    `).bind(retainCount).all();
+    const { results: successToDelete } = await env.DB.prepare(`WITH RankedBackups AS (SELECT id, file_name, file_size, created_at, ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn FROM backups WHERE status IN ('done','success')) SELECT id, file_name, created_at FROM RankedBackups WHERE rn > ? ORDER BY rn ASC`).bind(retainCount).all();
+    const lockDays = await getWormLockDays(env);
 
-    const totalSuccessToDelete = successToDelete.length;
     for (const backup of successToDelete) {
+      if (lockDays > 0) {
+        const expiryTime = new Date(backup.created_at || Date.now()).getTime() + lockDays * 24 * 60 * 60 * 1000;
+        if (Date.now() < expiryTime) continue;
+      }
       try {
         await env.BUCKET.delete(backup.file_name);
         await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(backup.id).run();
         deletedSuccessCount++;
       } catch (e) {
-        console.error(`[批量清理] 删除成功备份失败: ${backup.file_name}`, e);
         failedCount++;
       }
     }
 
-    // ========== 清理失败记录 ==========
     let failedToDelete = [];
     if (failedRetainCount === 0) {
-      // 设为0删除所有失败记录（失败记录没有R2文件，只删数据库行）
-      const { results } = await env.DB.prepare(`
-        SELECT id FROM backups WHERE status IN ('error','failed') ORDER BY created_at ASC
-      `).all();
+      const { results } = await env.DB.prepare(`SELECT id FROM backups WHERE status IN ('error','failed') ORDER BY created_at ASC`).all();
       failedToDelete = results;
     } else {
-      // 按保留数量删除超出的失败记录
-      const { results } = await env.DB.prepare(`
-        WITH RankedFailed AS (
-          SELECT id,
-                 ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn
-          FROM backups
-          WHERE status IN ('error','failed')
-        )
-        SELECT id FROM RankedFailed WHERE rn > ? ORDER BY rn ASC
-      `).bind(failedRetainCount).all();
+      const { results } = await env.DB.prepare(`WITH RankedFailed AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn FROM backups WHERE status IN ('error','failed')) SELECT id FROM RankedFailed WHERE rn > ? ORDER BY rn ASC`).bind(failedRetainCount).all();
       failedToDelete = results;
     }
 
-    const totalFailedToDelete = failedToDelete.length;
     for (const record of failedToDelete) {
       try {
         await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(record.id).run();
         deletedFailedCount++;
-      } catch (e) {
-        console.error(`[批量清理] 删除失败记录失败，id: ${record.id}`, e);
-        failedCount++;
-      }
+      } catch (e) { failedCount++; }
     }
 
-    const totalDeleted = deletedSuccessCount + deletedFailedCount;
-    let resultMsg = `清理完成：成功删除 ${totalDeleted} 条记录`;
-    const details = [];
-    if (deletedSuccessCount > 0) details.push(`成功备份 ${deletedSuccessCount} 个`);
-    if (deletedFailedCount > 0) details.push(`失败记录 ${deletedFailedCount} 条`);
-    if (details.length > 0) resultMsg += `（${details.join('，')}）`;
-    if (failedCount > 0) resultMsg += `，${failedCount} 条删除失败`;
-
-    const result = {
-      status: 'done',
-      deletedCount: totalDeleted,
-      deletedSuccessCount,
-      deletedFailedCount,
-      failedCount,
-      message: resultMsg
-    };
-
-    if (env.KV) {
-      await env.KV.put('cleanup_result', JSON.stringify(result), { expirationTtl: 300 });
-    }
-    console.log(resultMsg);
+    let resultMsg = `清理完成：成功删除 ${deletedSuccessCount + deletedFailedCount} 条记录`;
+    if (env.KV) await env.KV.put('cleanup_result', JSON.stringify({ status: 'done', deletedCount: deletedSuccessCount + deletedFailedCount, deletedSuccessCount, deletedFailedCount, failedCount, message: resultMsg }), { expirationTtl: 300 });
   } catch (e) {
-    console.error("批量清理备份失败:", e);
     errorMsg = e.message;
-    if (env.KV) {
-      await env.KV.put('cleanup_result', JSON.stringify({
-        status: 'error',
-        message: `清理失败：${errorMsg}，已成功删除 ${deletedSuccessCount + deletedFailedCount} 条记录`
-      }), { expirationTtl: 300 });
-    }
+    if (env.KV) await env.KV.put('cleanup_result', JSON.stringify({ status: 'error', message: `清理失败：${errorMsg}，已成功删除 ${deletedSuccessCount + deletedFailedCount} 条记录` }), { expirationTtl: 300 });
   }
 }
 
-// ---------- 旧备份清理（单库备份完成后自动执行） ----------
+// ---------- 旧备份清理（单库触发） ----------
 async function cleanupOldBackups(env, repoFullName, branch) {
   try {
     const retainCount = await getRetainCount(env);
-    const { results: oldBackups } = await env.DB.prepare(`
-      SELECT id, file_name FROM backups 
-      WHERE repo_name = ? AND branch = ? AND status IN ('done','success')
-      ORDER BY created_at DESC
-      LIMIT -1 OFFSET ?
-    `).bind(repoFullName, branch, retainCount).all();
-    
+    const { results: oldBackups } = await env.DB.prepare(`SELECT id, file_name, created_at FROM backups WHERE repo_name = ? AND branch = ? AND status IN ('done','success') ORDER BY created_at DESC LIMIT -1 OFFSET ?`).bind(repoFullName, branch, retainCount).all();
+    const lockDays = await getWormLockDays(env);
+
     for (const backup of oldBackups) {
+      if (lockDays > 0) {
+        const expiryTime = new Date(backup.created_at || Date.now()).getTime() + lockDays * 24 * 60 * 60 * 1000;
+        if (Date.now() < expiryTime) continue;
+      }
       try {
         await env.BUCKET.delete(backup.file_name);
         await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(backup.id).run();
-        console.log(`[清理旧备份] 已删除超出保留数量的旧备份: ${backup.file_name}`);
-      } catch (e) {
-        console.error(`[清理旧备份] 删除失败: ${backup.file_name}`, e);
-      }
+      } catch (e) {}
     }
 
-    // 同时清理超出数量的失败记录
     const failedRetainCount = await getFailedRetainCount(env);
     let failedRecordsToDelete = [];
     if (failedRetainCount === 0) {
-      // 保留0条时删除当前仓库该分支的所有失败记录
-      const { results } = await env.DB.prepare(`
-        SELECT id FROM backups 
-        WHERE repo_name = ? AND branch = ? AND status IN ('error','failed')
-        ORDER BY created_at ASC
-      `).bind(repoFullName, branch).all();
+      const { results } = await env.DB.prepare(`SELECT id FROM backups WHERE repo_name = ? AND branch = ? AND status IN ('error','failed') ORDER BY created_at ASC`).bind(repoFullName, branch).all();
       failedRecordsToDelete = results;
     } else {
-      // 保留指定数量，删除超出的
-      const { results } = await env.DB.prepare(`
-        SELECT id FROM backups 
-        WHERE repo_name = ? AND branch = ? AND status IN ('error','failed')
-        ORDER BY created_at DESC
-        LIMIT -1 OFFSET ?
-      `).bind(repoFullName, branch, failedRetainCount).all();
+      const { results } = await env.DB.prepare(`SELECT id FROM backups WHERE repo_name = ? AND branch = ? AND status IN ('error','failed') ORDER BY created_at DESC LIMIT -1 OFFSET ?`).bind(repoFullName, branch, failedRetainCount).all();
       failedRecordsToDelete = results;
     }
     
     for (const record of failedRecordsToDelete) {
-      try {
-        await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(record.id).run();
-        console.log(`[清理失败记录] 已删除超出保留数量的失败记录，id: ${record.id}`);
-      } catch (e) {
-        console.error(`[清理失败记录] 删除失败，id: ${record.id}`, e);
-      }
+      try { await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(record.id).run(); } catch (e) {}
     }
-  } catch (e) {
-    console.error("清理旧备份失败:", e);
-  }
+  } catch (e) {}
 }
 
 // ---------- 备份执行 ----------
@@ -755,93 +609,130 @@ async function performBackup(env, owner, repoName, branch, cloneUrl) {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const fileName = `${owner}-${repoName}-${branch}-${timestamp}.tar.gz`;
   const repoFullName = `${owner}/${repoName}`;
-  let status = "error";
-  let errorMsg = "";
-  let fileSize = 0;
+  let status = "error"; let errorMsg = ""; let fileSize = 0;
+  
   try {
     if (!env.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is not configured");
     if (!env.BUCKET) throw new Error("R2 BUCKET binding is missing");
 
-    // 提前检查熔断状态
     const pauseCheck = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
-    if (pauseCheck && pauseCheck.value === 'true') {
-      throw new Error("可用空间不足，已暂停所有备份功能。请手动清理历史备份并在管理面板点击恢复。");
-    }
+    if (pauseCheck && pauseCheck.value === 'true') throw new Error("errBackupPaused");
 
-    // 只要当前已用空间 + 100KB 超过上限，就会触发熔断
     await checkAndCleanSpace(env, 1024 * 100);
+
+    const token = getGithubToken(env, owner);
+    let commitSha = "unknown";
+    try {
+      const commitRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}/commits/${branch}`, {
+        headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+      });
+      if (commitRes.ok) commitSha = (await commitRes.json()).sha || "unknown";
+    } catch (e) {}
 
     const tarballUrl = `https://api.github.com/repos/${owner}/${repoName}/tarball/refs/heads/${branch}`;
     const response = await fetch(tarballUrl, {
-      headers: {
-        "Authorization": `token ${env.GITHUB_TOKEN}`,
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "github-backup-worker-cloudflare"
-      }
+      headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
     });
+    
     if (!response.ok) {
-      throw new Error(`GitHub API Error: ${response.status} ${response.statusText}`);
+      if (response.status === 404) {
+        throw new Error("errRepoNotFoundMsg|" + repoFullName);
+      }
+      throw new Error(`errGithubApi|${response.status}`);
     }
 
     const lengthHeader = response.headers.get("Content-Length");
     const contentLength = lengthHeader ? Number(lengthHeader) : NaN;
 
-    // 调用容量检查
     if (Number.isFinite(contentLength) && contentLength > 0) {
       await checkAndCleanSpace(env, contentLength);
+    }
+
+    const lockDays = await getWormLockDays(env);
+    let objectLock = undefined;
+    if (lockDays > 0) {
+      const lockDate = new Date(); lockDate.setDate(lockDate.getDate() + lockDays);
+      objectLock = { retainUntilDate: lockDate.toISOString(), mode: "COMPLIANCE" };
     }
 
     if (Number.isFinite(contentLength) && contentLength > 0) {
       const { readable, writable } = new FixedLengthStream(contentLength);
       const piping = response.body.pipeTo(writable);
       await env.BUCKET.put(fileName, readable, {
-        httpMetadata: { contentType: "application/gzip" }
+        httpMetadata: { contentType: "application/gzip" },
+        customMetadata: { "repo": repoFullName, "branch": branch, "backup_time": new Date().toISOString(), "commit_sha": commitSha, "format": "tarball", "source_url": `https://github.com/${repoFullName}` },
+        objectLock: objectLock 
       });
       await piping;
       fileSize = contentLength;
     } else {
-      console.warn("No Content-Length from GitHub, falling back to buffered upload");
       const buf = await response.arrayBuffer();
       fileSize = buf.byteLength;
       await checkAndCleanSpace(env, fileSize);
       await env.BUCKET.put(fileName, new Uint8Array(buf), {
-        httpMetadata: { contentType: "application/gzip" }
+        httpMetadata: { contentType: "application/gzip" },
+        customMetadata: { "repo": repoFullName, "branch": branch, "backup_time": new Date().toISOString(), "commit_sha": commitSha, "format": "tarball", "source_url": `https://github.com/${repoFullName}` },
+        objectLock: objectLock 
       });
     }
 
-    status = "done";
-    errorMsg = "errBackupSuccessMsg"; // 存错误码，前端去翻译
-    console.log(`Backup successful: ${fileName}, size: ${fileSize} bytes`);
+    try {
+      if (fileSize <= 0) throw new Error("File size is 0");
+      const checkObj = await env.BUCKET.get(fileName, { range: { offset: 0, length: 2 } });
+      if (!checkObj) throw new Error("Cannot read back from R2");
+      const bytes = new Uint8Array(await checkObj.arrayBuffer());
+      if (bytes[0] !== 31 || bytes[1] !== 139) throw new Error("Invalid gzip header format");
+      status = "done";
+      errorMsg = "errBackupSuccessMsg";
+    } catch (verifyError) {
+      throw new Error(`Validation failed: ${verifyError.message}`);
+    }
+
   } catch (e) {
-    status = "error";
+    status = "error"; 
     errorMsg = e.message;
-    console.error(`Backup failed for ${repoFullName}: ${errorMsg}`, e.stack || "");
+    
+    // 👇 新增：发送失败通知
+    try {
+      const setting = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_webhook'").first();
+      if (setting && setting.value) {
+        const alertUrl = setting.value;
+        let payload, contentType;
+
+        // 判断是否为 Server酱 / PushPlus，使用表单格式
+        if (alertUrl.includes('sctapi.ftqq.com') || alertUrl.includes('pushplus.plus')) {
+          contentType = "application/x-www-form-urlencoded";
+          payload = `title=${encodeURIComponent('🚨 GitHub灾备告警')}&desp=${encodeURIComponent(`仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`)}`;
+        } else {
+          // 飞书、钉钉、Slack、Discord 等使用 JSON 格式
+          contentType = "application/json";
+          payload = JSON.stringify({
+            msgtype: "text",
+            text: { content: `🚨 [GitHub灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}` }
+          });
+        }
+
+        await fetch(alertUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': contentType },
+          body: payload
+        });
+      }
+    } catch (alertError) {
+      console.error("发送告警失败，不影响备份主流程:", alertError);
+    }
   } finally {
     try {
       if (env.DB) {
-        await env.DB.prepare(
-          "INSERT INTO backups (repo_name, branch, file_name, file_size, status, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        ).bind(repoFullName, branch, fileName, fileSize, status, errorMsg, new Date().toISOString()).run();
-        // 无论成功还是失败，都执行清理（成功备份清理旧成功备份，失败记录清理旧失败记录）
+        await env.DB.prepare("INSERT INTO backups (repo_name, branch, file_name, file_size, status, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(repoFullName, branch, fileName, fileSize, status, errorMsg, new Date().toISOString()).run();
         await cleanupOldBackups(env, repoFullName, branch);
-      } else {
-        console.warn("D1 DB binding is missing, skipping log entry.");
       }
     } catch (dbError) {
-      console.error("Failed to log to D1:", dbError);
-      if (!errorMsg) errorMsg = dbError.message;
-      status = "error";
+      if (!errorMsg) errorMsg = dbError.message; status = "error";
     }
   }
 
-  return {
-    status,
-    repo: repoFullName,
-    branch,
-    fileName,
-    fileSize,
-    message: errorMsg
-  };
+  return { status, repo: repoFullName, branch, fileName, fileSize, message: errorMsg };
 }
 
 async function checkAndCleanSpace(env, incomingSize = 0) {
@@ -849,78 +740,52 @@ async function checkAndCleanSpace(env, incomingSize = 0) {
   const maxGB = parseFloat(setting ? setting.value : "8");
   const maxBytes = maxGB * 1024 * 1024 * 1024;
   
-  const { total } = await env.DB.prepare(
-    "SELECT SUM(file_size) as total FROM backups WHERE status IN ('done','success')"
-  ).first();
+  const { total } = await env.DB.prepare("SELECT SUM(file_size) as total FROM backups WHERE status IN ('done','success')").first();
   let currentSize = total || 0;
 
-  // 如果空间够了，按需自动解除熔断（只在当前是熔断状态时才写，避免每次都产生无谓写入）
   if (currentSize + incomingSize <= maxBytes) {
     const pauseCheck = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
-    if (pauseCheck && pauseCheck.value === 'true') {
-      await env.DB.prepare("UPDATE settings SET value = 'false' WHERE key = 'backup_paused'").run();
-    }
+    if (pauseCheck && pauseCheck.value === 'true') await env.DB.prepare("UPDATE settings SET value = 'false' WHERE key = 'backup_paused'").run();
     return;
   }
 
-  // 如果空间不够，且已经熔断了，就拦截
   const pauseState = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
-  if (pauseState && pauseState.value === 'true') {
-    throw new Error("可用空间不足，已暂停所有备份功能。请手动清理历史备份并在管理面板点击恢复。");
+  if (pauseState && pauseState.value === 'true') throw new Error("errBackupPaused");
+
+  const minRetain = await getMinRetainCount(env);
+  const retainN = await getRetainCount(env);
+  
+  if (minRetain >= retainN) {
+    await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_paused', 'true')").run();
+    throw new Error("errBackupSpaceFull");
   }
 
-  console.warn(`[容量预警] 空间不足（已用 ${(currentSize/1024/1024).toFixed(2)}MB / 上限 ${maxGB}GB），开始智能清理冗余备份...`);
-
-  // 智能清理：保留每个库最新的一条，删除其余的
-  const { results: redundantBackups } = await env.DB.prepare(`
-    WITH RankedBackups AS (
-      SELECT id, file_name, file_size,
-             ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn
-      FROM backups
-      WHERE status IN ('done','success')
-    )
-    SELECT id, file_name, file_size FROM RankedBackups 
-    WHERE rn > 1 
-    ORDER BY id ASC
-  `).all();
+  const { results: redundantBackups } = await env.DB.prepare(`WITH RankedBackups AS (SELECT id, file_name, file_size, created_at, ROW_NUMBER() OVER (PARTITION BY repo_name, branch ORDER BY created_at DESC) as rn FROM backups WHERE status IN ('done','success')) SELECT id, file_name, file_size, created_at FROM RankedBackups WHERE rn > ? ORDER BY id ASC`).bind(minRetain).all();
+  const lockDays = await getWormLockDays(env);
 
   for (const backup of redundantBackups) {
     if (currentSize + incomingSize <= maxBytes) break; 
+    if (lockDays > 0) {
+      const expiryTime = new Date(backup.created_at || Date.now()).getTime() + lockDays * 24 * 60 * 60 * 1000;
+      if (Date.now() < expiryTime) continue;
+    }
     try {
       await env.BUCKET.delete(backup.file_name);
       await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(backup.id).run();
       currentSize -= backup.file_size;
-      console.log(`[容量清理] 已删除冗余历史备份: ${backup.file_name} (释放 ${(backup.file_size/1024/1024).toFixed(2)}MB)`);
-    } catch (e) {
-      console.error(`[容量清理] 删除失败: ${backup.file_name}`, e);
-    }
+    } catch (e) {}
   }
 
-  // 如果删光了冗余记录，空间还是不够，触发熔断
   if (currentSize + incomingSize > maxBytes) {
-    try {
-      await env.DB.prepare(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_paused', 'true')"
-      ).run();
-    } catch (e) {
-      console.error("写入熔断状态失败:", e);
-    }
+    try { await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_paused', 'true')").run(); } catch (e) {}
     throw new Error("errBackupSpaceFull"); 
   }
 }
 
 // ---------- 管理 UI ----------
 async function handleAdminUI(request, env) {
-  if (!isAuthed(request, env)) {
-    return new Response(loginPageHtml(dict), {
-      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-      status: 200
-    });
-  }
-  return new Response(adminPageHtml(dict), {
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-    status: 200
-  });
+  if (!isAuthed(request, env)) return new Response(loginPageHtml(dict), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }, status: 200 });
+  return new Response(adminPageHtml(dict), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }, status: 200 });
 }
 
 function loginPageHtml(dict) {
@@ -975,7 +840,7 @@ function loginPageHtml(dict) {
         }
         
         if (key === 'pageTitle') {
-          el.textContent = t(key) + ' v2.22';
+          el.textContent = t(key) + ' v' + WORKER_VERSION;
           return;
         }
         el.textContent = t(key);
@@ -1019,7 +884,7 @@ function loginPageHtml(dict) {
 
 function adminPageHtml(dict) {
   return `<!DOCTYPE html>
-<!-- v2.22 -->
+<!-- v${WORKER_VERSION} -->
 <html lang="zh-CN"><head><meta charset="UTF-8"><title data-i18n="headerTitle">GitHub 仓库备份管理</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAFb0lEQVR42q2XXYhd1RXHf2vtcz/m3jszGUlCmERJg9GY+oVgQi3FokXa2mIgNiKKtk8FkRYUQfRFEAUf9CUPFhQLfSlYS2yttbXYUkkUUvxo1IeIJqIGa0rinTv33rln37P36sO5n5nM5E7qhgOHfdZZ67/+a6291pYYozGyRAQzw2xs+/9eIjLQPbZvZgaGGZgZWZZ97cZHQSRJMgZGYowmIoSQ4X0X59xA6OtcZkYWAiHLKBaLqGoOKsZoZkaaphSLRZxzkyslZ0qYHGwWMnzqKZfLiAgqInjvUdU1Ge8bXotxgMQlOOfw3ucAYoyEECgUCmv2/HjrJJ+0To7tTbIKhQJZlhFjJIkx5slwHjH31gU7v2SMljuenE/J9Wm/tLZ52d7ELEbLGTiXYDQwgz5B/XeVkSQ0IMazuQq9bF+mtyefnMu4St+CDZUixAiq0ncf1pDA/XCb2coAzEDFeP+zLq+8G/nwC8MQdszDD69Wdm4p9BAq6ZF3SF/7K1KuYBbBDCmVSa64ktLub6OrVcXKnkee/ptn/1+MehvW1wTD+PM78Nw/Aj//XuTemxyKEo4eJf31s8jcOiwEBCGmHUQEv+8OZu57MPd6xPPBybg8NnnYfvuG5/E/wNb18Ohtyre25xS/8WHGE380mh0ZFIBUKkipSGHPT5i69XYIgfDFCZb2P4U/8DzpD35M+ZtXDJWvxICRf/+qmfH0q8a6ivDkXcKubaWBzK27HdddkjE/lxCzmOe+GeZTdG6O4oUX5YJbv4E//CbhgyPY6VPDuI7kwDIAMYJTePt45NhJ2Lsbdm0r0Q3g1FDJFczP5b9pYsNDSB1xoU73v1/mDJw4QXbodfTSHSQ7duYGet6Plv1Zc+A/C+CDcPEmIRokCq008sgLXVopOIFgxvx04OF9NTRGpDZN95WXqB/4Xa6k00HMKP7ifgobNo7RvyID/VUq5N620n69QxbgXx9HFtpC4uB0U7h4Q78MldjpULh2N8VrdmExYl1P9+A/8b/aT7M2Q+2WvQMQKzLQB3bZZmF2Sjh01PBZoJgkVErK7+8rkjg41QjsfSowVwUFTATSDsnlV1G986dY72hIb7yJxbv24Q88T7z5FjRZ7u9YSqrkJXjZ5oTrdxpvH1Mee9Gz1A0UE1g/nbCu4jh4FE42lO2bbFC2IoKdcRrbYgOcQ2IcJOBEIVBRHtqT8NGXXZ55TXn3E893dgjlBP79aeTVI8qF6427v9v7PQakWCK8dZhGu51XxVKb7NDr2FencXfcjRYK5y7DPgtmsHVDwm/ugSf/lPH3D+CtY7mnM1PKDZfDAz9K2D6fnwUiArUa8fjHhPeO5Eyo4jZuovzLB6je+bOxhjKaA+K9t06nQ61WG6Nm0AeIfH468OkpCBE2z8G2jQ5QYjRUhazVJC7Uc7pF8xNFBJmdwxWLy/qkmVGv16lUKiv3gj4ThrLlAmXLBeMKzKzHppFUa1CtnWVwAUJYtVElq3etPJvNckYGHVaEZfOLwZnTibBKl5QJAIwCcSMGLWtgcWGoBUPcLOJm1jCRjACYeCKyCKKE1ptY42XQUo4hdJCZm0lmvz+QmXg2yLLMFhcXmZ6enngqNlZl9ZwrhEC9vsDs7AzqnENV6XQ6a5gJDbE4/qxhOl1qL6EqOOdQM6NcLtNut/HeTwwB0fFnQv/TNKXZajI1NTW8GQEsLS3RaDSYqlSoVio451YZ1W2EdDsjCLYMjJkRQqDdbtNsNZmZnqFarY5eTnOhNE1pLDbodjOw/tQrPXpl0PvXNIJLr0oQVJVarTbwfoyB0XG52+3ivSe/tAw9FpFhuQ8rcDiyn/GtL9K/9jlVtJfoMUZUlf8BqsOeGwr0XCYAAAAASUVORK5CYII=">
 </head>
@@ -1049,7 +914,12 @@ function adminPageHtml(dict) {
   <!-- 顶部标题栏 -->
   <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e1e4e8; padding-bottom: 12px; margin-bottom: 20px;">
     <h1 style="margin: 0; font-size: 24px; color: #24292e;" data-i18n="headerTitle">GitHub 仓库备份管理</h1>
-    <span style="background: #e1e4e8; color: #586069; padding: 4px 10px; border-radius: 12px; font-size: 13px; font-weight: 600;">v2.22</span>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <div style="font-size: 22px; font-weight: 900; letter-spacing: 1px; font-family: -apple-system, sans-serif;">
+        <span style="color: #007bff;">G</span><span style="color: #d73a49;">B</span><span style="color: #28a745;">W</span>
+      </div>
+      <span style="background: #e1e4e8; color: #586069; padding: 4px 10px; border-radius: 12px; font-size: 13px; font-weight: 600;">v${WORKER_VERSION}</span>
+    </div>
   </div>
 
   <div id="pauseWarning" style="margin-bottom: 20px; padding: 15px; background: #ffebe9; border: 1px solid #ff8182; border-radius: 6px; color: #d73a49; display: none; justify-content: space-between; align-items: center;">
@@ -1062,6 +932,7 @@ function adminPageHtml(dict) {
     <input id="manualRepo" type="text" data-i18n-placeholder="manualRepoPlaceholder" style="padding: 6px 12px; border: 1px solid #ccc; border-radius: 4px; width: 300px;" />
     <input id="manualBranch" type="text" data-i18n-placeholder="manualBranchPlaceholder" style="padding: 6px 12px; border: 1px solid #ccc; border-radius: 4px; width: 220px;" />
     <button id="startBackupBtn" onclick="triggerManualBackup()" data-i18n="startBackup" style="padding: 6px 16px; background: #007bff; color: #fff; border: none; border-radius: 4px; cursor: pointer;"></button>
+    <button class="refresh-btn" onclick="auditBackups()" style="background:#d73a49; margin-right:8px;" data-i18n="auditLogs"></button>
     <button class="refresh-btn" id="refreshBtn" onclick="loadLogs()" data-i18n="refreshLogs" style="margin-left:auto;"></button>
     <button class="refresh-btn" id="logoutBtn" style="background:#6c757d;" onclick="logout()" data-i18n="logout"></button>
   </div>
@@ -1076,25 +947,46 @@ function adminPageHtml(dict) {
     <button id="startFullBackupBtn" onclick="syncOrganization()" data-i18n="startFullBackup" style="padding: 6px 16px; background: #d73a49; color: #fff; border: none; border-radius: 4px; cursor: pointer;"></button>
     <span id="fullBackupHint" data-i18n="fullBackupHint" style="font-size: 12px; color: #666; width: 100%;"></span>
   </div>
-  <div style="margin-top: 16px; padding: 12px; background: #eef2f5; border: 1px solid #cbd5e1; border-radius: 6px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-    <strong id="settingsTitle" data-i18n="settingsTitle"></strong>
-    <label style="font-size: 14px; display:flex; align-items:center; gap:4px;" class="setting-item">
+  <div style="margin-top: 16px; padding: 12px; background: #eef2f5; border: 1px solid #cbd5e1; border-radius: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+    <strong id="settingsTitle" data-i18n="settingsTitle" style="white-space: nowrap;"></strong>
+    
+    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
       <span id="r2MaxSpaceLabel" data-i18n="r2MaxSpace"></span>
-      <input id="r2MaxGb" type="number" step="0.5" value="8" min="1" max="1000" style="padding: 6px; border: 1px solid #ccc; border-radius: 4px; width: 80px;" />
+      <input id="r2MaxGb" type="number" step="0.5" value="8" min="1" max="1000" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
       <span id="gbUnitLabel" data-i18n="gbUnit"></span>
     </label>
-    <label style="font-size: 14px; display:flex; align-items:center; gap:4px;" class="setting-item">
+    
+    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
       <span id="retainCountLabel" data-i18n="retainCount"></span>
-      <input id="backupRetainCount" type="number" value="5" min="1" max="100" style="padding: 6px; border: 1px solid #ccc; border-radius: 4px; width: 60px;" />
+      <input id="backupRetainCount" type="number" value="5" min="1" max="100" oninput="if(parseInt(this.value) < parseInt(document.getElementById('minRetainCount').value)) document.getElementById('minRetainCount').value = this.value;" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
       <span id="backupsUnitLabel" data-i18n="backupsUnit"></span>
     </label>
-    <label style="font-size: 14px; display:flex; align-items:center; gap:4px;" class="setting-item">
+    
+    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+      <span id="minRetainCountLabel" data-i18n="minRetainCount"></span>
+      <input id="minRetainCount" type="number" value="5" min="1" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" oninput="syncMinRetain(this)" />
+      <span id="minBackupsUnitLabel" data-i18n="backupsUnit"></span>
+    </label>
+    
+    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
       <span id="failedRetainCountLabel" data-i18n="failedRetainCount"></span>
-      <input id="failedRetainCount" type="number" value="10" min="0" max="10000" style="padding: 6px; border: 1px solid #ccc; border-radius: 4px; width: 70px;" />
+      <input id="failedRetainCount" type="number" value="10" min="0" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
       <span id="recordsUnitLabel" data-i18n="recordsUnit"></span>
     </label>
-    <button id="saveSettingsBtn" onclick="saveSettings()" data-i18n="save" style="padding: 6px 16px; background: #475569; color: #fff; border: none; border-radius: 4px; cursor: pointer;"></button>
-    <span id="settingsHint" data-i18n="settingsHint" style="font-size: 12px; color: #666; width: 100%;"></span>
+
+    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+      <span id="lockDaysLabel" data-i18n="lockDays"></span>
+      <input id="lockDays" type="number" value="0" min="0" max="30" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
+      <span id="lockDaysUnitLabel" data-i18n="lockDaysUnit"></span>
+    </label>
+
+    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+      <span id="alertWebhookLabel" data-i18n="alertWebhook"></span>
+      <input id="alertWebhook" type="text" data-i18n-placeholder="alertWebhookPlaceholder" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 400px;" />
+    </label>
+    
+    <button id="saveSettingsBtn" onclick="saveSettings()" data-i18n="save" style="padding: 4px 10px; background: #475569; color: #fff; border: none; border-radius: 4px; cursor: pointer; white-space: nowrap;"></button>
+    <span id="settingsHint" data-i18n="settingsHint" style="font-size: 12px; color: #666; width: 100%; margin-top: 4px;"></span>
   </div>
   <div style="margin-top: 24px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
     <div style="display: flex; align-items: center; gap: 8px;">
@@ -1168,7 +1060,7 @@ function adminPageHtml(dict) {
         if (key === 'zh' || key === 'en') return;
         // pageTitle 特殊处理，加版本号
         if (key === 'pageTitle') {
-          el.textContent = t(key) + ' v2.22';
+          el.textContent = t(key) + ' v' + ${WORKER_VERSION};
           return;
         }
         el.textContent = t(key);
@@ -1227,7 +1119,36 @@ function adminPageHtml(dict) {
     }
     window.applyLang = applyLang;
 
+    function syncMinRetain(el) {
+      const n = parseInt(document.getElementById('backupRetainCount').value, 10) || 1;
+      const m = parseInt(el.value, 10) || 1;
+      if (m > n) el.value = n;
+    }
+
     async function logout(){ await fetch('/logout',{method:'POST'}); location.reload(); }
+
+    async function auditBackups() {
+      if (!confirm(t('auditConfirm'))) return;
+      
+      const btns = document.querySelectorAll('.refresh-btn');
+      btns.forEach(b => b.disabled = true);
+      
+      try {
+        const res = await fetch('/api/backup/audit', { method: 'POST' });
+        const result = await res.json();
+        if (result.success) {
+          const msg = result.errorCode ? t(result.errorCode, result.params || {}) : result.message;
+          alert(msg);
+          loadLogs();
+        } else {
+          alert(t('auditFailed') + (result.message || t('unknownError')));
+        }
+      } catch(e) { 
+        alert(t('auditFailed') + e.message); 
+      } finally {
+        btns.forEach(b => b.disabled = false);
+      }
+    }
 
     async function deleteBackup(fileName, btn){
       if(!confirm(t('confirmDelete', {name: fileName}))) return;
@@ -1236,7 +1157,11 @@ function adminPageHtml(dict) {
         const res = await fetch('/api/backup/delete?file=' + encodeURIComponent(fileName), { method:'DELETE' });
         const result = await res.json();
         if (result.success) { alert(t('deleteSuccess')); loadLogs(); }
-        else { alert(t('deleteFailed') + (result.message || t('unknownError'))); btn.disabled = false; btn.textContent = t('delete'); }
+        else { 
+          const errMsg = result.errorCode ? t(result.errorCode, result.params || {}) : (result.message || t('unknownError'));
+          alert(t('deleteFailed') + errMsg); 
+          btn.disabled = false; btn.textContent = t('delete'); 
+        }
       } catch(e) { alert(t('deleteFailed') + e.message); btn.disabled = false; btn.textContent = t('delete'); }
     }
 
@@ -1291,8 +1216,22 @@ function adminPageHtml(dict) {
         const data = await res.json();
         if (data.success) {
           if (data.settings.r2_max_gb) document.getElementById('r2MaxGb').value = data.settings.r2_max_gb;
-          if (data.settings.backup_retain_count) document.getElementById('backupRetainCount').value = data.settings.backup_retain_count;
-          if (data.settings.backup_failed_retain_count !== undefined) document.getElementById('failedRetainCount').value = data.settings.backup_failed_retain_count;
+          
+          if (data.settings.backup_retain_count !== undefined) {
+            document.getElementById('backupRetainCount').value = data.settings.backup_retain_count;
+          }
+          if (data.settings.backup_min_retain_count !== undefined) {
+            document.getElementById('minRetainCount').value = data.settings.backup_min_retain_count;
+          }
+          if (data.settings.backup_failed_retain_count !== undefined) { // 👈 修复：原来可能是没有 !== undefined 校验，导致回填出错
+            document.getElementById('failedRetainCount').value = data.settings.backup_failed_retain_count;
+          }
+          if (data.settings.worm_lock_days !== undefined) {
+          document.getElementById('lockDays').value = data.settings.worm_lock_days;
+          }
+          if (data.settings.alert_webhook !== undefined) {
+            document.getElementById('alertWebhook').value = data.settings.alert_webhook;
+          }
         }
       } catch(e) { console.error(t('loadSettingsFailed'), e); }
     }
@@ -1301,11 +1240,20 @@ function adminPageHtml(dict) {
       const r2MaxGbVal = document.getElementById('r2MaxGb').value;
       const retainCountVal = document.getElementById('backupRetainCount').value;
       const failedRetainCountVal = document.getElementById('failedRetainCount').value;
+      const minRetainValStr = document.getElementById('minRetainCount').value; // 👈 读取 m
       const newRetainCount = parseInt(retainCountVal, 10);
       const newFailedRetainCount = parseInt(failedRetainCountVal, 10);
+      let newMinRetainCount = parseInt(minRetainValStr, 10); // 👈 解析 m
+      const lockDaysVal = parseInt(document.getElementById('lockDays').value, 10) || 0;
+      const alertWebhookVal = document.getElementById('alertWebhook').value.trim();
+
       if (!r2MaxGbVal || parseFloat(r2MaxGbVal) < 1) return alert(t('inputValidR2'));
       if (!Number.isFinite(newRetainCount) || newRetainCount < 1) return alert(t('inputValidRetain'));
       if (!Number.isFinite(newFailedRetainCount) || newFailedRetainCount < 0) return alert(t('inputValidFailedRetain'));
+      if (!Number.isFinite(newMinRetainCount) || newMinRetainCount < 1) newMinRetainCount = 1;
+      if (newMinRetainCount > newRetainCount) newMinRetainCount = newRetainCount;
+      document.getElementById('minRetainCount').value = newMinRetainCount; // 将修正后的值回写页面
+      
       const btn = document.getElementById('saveSettingsBtn');
       const originalText = btn.textContent;
       btn.disabled = true;
@@ -1313,7 +1261,10 @@ function adminPageHtml(dict) {
       try {
         const countRes = await fetch('/api/backup/cleanup-count', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ backup_retain_count: newRetainCount, backup_failed_retain_count: newFailedRetainCount })
+          body: JSON.stringify({ 
+            backup_retain_count: newRetainCount, 
+            backup_failed_retain_count: newFailedRetainCount 
+          })
         });
         const countData = await countRes.json();
         if (!countData.success) throw new Error(countData.message || t('countCleanupFailed'));
@@ -1331,7 +1282,11 @@ function adminPageHtml(dict) {
           if (!confirm(confirmMsg)) { btn.disabled = false; btn.textContent = originalText; return; }
           const cleanupRes = await fetch('/api/backup/cleanup', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ backup_retain_count: newRetainCount, backup_failed_retain_count: newFailedRetainCount })
+            body: JSON.stringify({ 
+              backup_retain_count: newRetainCount, 
+              backup_min_retain_count: newMinRetainCount, // 👈 补上 m
+              backup_failed_retain_count: newFailedRetainCount 
+            })
           });
           const cleanupResult = await cleanupRes.json();
           if (!cleanupResult.success) throw new Error(cleanupResult.message || t('submitCleanupFailed'));
@@ -1341,10 +1296,22 @@ function adminPageHtml(dict) {
         }
         const saveRes = await fetch('/api/settings', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ r2_max_gb: parseFloat(r2MaxGbVal), backup_retain_count: newRetainCount, backup_failed_retain_count: newFailedRetainCount })
+          body: JSON.stringify({ 
+            r2_max_gb: parseFloat(r2MaxGbVal), 
+            backup_retain_count: newRetainCount, 
+            backup_min_retain_count: newMinRetainCount, // 👈 确保传了 m
+            backup_failed_retain_count: newFailedRetainCount,
+            worm_lock_days: lockDaysVal,
+            alert_webhook: alertWebhookVal
+          })
         });
         const saveResult = await saveRes.json();
-        if (saveResult.success) { alert(t('settingsSavedNoCleanup')); loadLogs(); }
+        if (saveResult.success) { 
+          // 👇 保存成功后，立刻请求一次空间检查
+          await fetch('/api/settings/check-space', { method: 'POST' });
+          alert(t('settingsSavedNoCleanup')); 
+          loadLogs(); 
+        }
         else alert(t('saveFailed') + saveResult.message);
       } catch(e) { alert(t('operationFailed') + e.message); }
       finally { btn.disabled = false; btn.textContent = originalText; }
@@ -1366,8 +1333,17 @@ function adminPageHtml(dict) {
           } else if (data.status === 'done') {
             await fetch('/api/settings', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ r2_max_gb: r2MaxGb, backup_failed_retain_count: parseInt(document.getElementById('failedRetainCount').value, 10) })
+              body: JSON.stringify({ 
+                r2_max_gb: r2MaxGb, 
+                backup_retain_count: parseInt(document.getElementById('backupRetainCount').value, 10),
+                backup_min_retain_count: parseInt(document.getElementById('minRetainCount').value, 10), 
+                backup_failed_retain_count: parseInt(document.getElementById('failedRetainCount').value, 10),
+                worm_lock_days: parseInt(document.getElementById('lockDays').value, 10)
+              })
             });
+            // 👇 触发空间核算，自动解封
+            await fetch('/api/settings/check-space', { method: 'POST' });
+            
             alert(t('settingsSaved') + data.message);
             btn.disabled = false; btn.textContent = originalText; loadLogs();
           } else if (data.status === 'error') {
@@ -1518,7 +1494,8 @@ function adminPageHtml(dict) {
           alert(t('deleteSuccess'));
           loadLogs();
         } else {
-          alert(t('deleteFailed') + (result.message || t('unknownError')));
+          const errMsg = result.errorCode ? t(result.errorCode, result.params || {}) : (result.message || t('unknownError'));
+          alert(t('deleteFailed') + errMsg);
           btn.disabled = false; btn.textContent = t('delete');
         }
       } catch (e) {
@@ -1600,7 +1577,8 @@ function adminPageHtml(dict) {
           loadLogs();
         } else if (data.status === 'error') {
           isPolling = false; btn.disabled = false; btn.textContent = originalText;
-          alert(t('fullBackupFailed') + data.message); loadLogs();
+          alert(t('fullBackupFailed') + data.message); 
+          loadLogs();
         }
       } catch (e) { console.error(t('fullBackupTimeout'), e); setTimeout(() => pollSyncStatus(btn, originalText), 3000); }
     }
@@ -1622,6 +1600,19 @@ function adminPageHtml(dict) {
         return matchRepo && matchOwner;
       });
 
+      // 👇 排序逻辑，失败记录永远置顶
+      filteredLogs.sort((a, b) => {
+        const isFailA = (a.status === 'error' || a.status === 'failed') ? 1 : 0;
+        const isFailB = (b.status === 'error' || b.status === 'failed') ? 1 : 0;
+        
+        // 首先按状态排（失败的排前面）
+        if (isFailA !== isFailB) {
+          return isFailB - isFailA; 
+        }
+        // 如果状态相同，按时间倒序排（最新的排前面）
+        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      });
+
       if (filteredLogs.length === 0) {
         tbody.innerHTML = '<tr><td colspan="8">' + t('noRecords') + '</td></tr>';
         return;
@@ -1635,7 +1626,7 @@ function adminPageHtml(dict) {
         const lang = getLang();
         const dateStr = log.created_at ? new Date(log.created_at).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : '-';
 
-        // 👇 对数据库中存的消息进行翻译映射
+        // 对数据库中存的消息进行翻译映射
         let displayError = log.error_msg || '-';
         if (log.error_msg === 'errBackupSuccessMsg' || log.error_msg === '备份成功') {
           displayError = t('errBackupSuccessMsg');
@@ -1643,13 +1634,15 @@ function adminPageHtml(dict) {
           displayError = t('errBackupSpaceFull');
         } else if (log.error_msg === 'errBackupPaused' || log.error_msg.includes('已暂停所有备份功能')) {
           displayError = t('errBackupPaused');
-        } else if (log.error_msg === 'errGithubApi' || log.error_msg.includes('GitHub API Error')) {
-          // 提取状态码（比如 404）进行翻译
-          const match = log.error_msg.match(/(\d+)/);
-          displayError = match ? t('errGithubApi', { status: match[1] }) : log.error_msg;
+        } else if (log.error_msg && log.error_msg.startsWith('errRepoNotFoundMsg')) {
+          const repo = log.error_msg.split('|')[1] || '';
+          displayError = t('errRepoNotFoundMsg', { repo });
+        } else if (log.error_msg && log.error_msg.startsWith('errGithubApi')) {
+          const status = log.error_msg.split('|')[1] || 'Unknown';
+          displayError = t('errGithubApi', { status });
+        } else if (log.error_msg === 'errGithubTokenExpired') {
+          displayError = t('errGithubTokenExpired');
         }
-        // 如果数据库中存的就是中文的旧数据（如“GitHub API 错误: 404”），这句会覆盖
-        // 如果前端临时需要展示后端传回来的 message，会保留原始文本
 
         const cells = [
           dateStr, log.repo_name || '-', log.branch || '-', log.file_name || '-',
@@ -1669,13 +1662,11 @@ function adminPageHtml(dict) {
             a.className = 'btn btn-download'; a.textContent = t('download');
             tdAction.appendChild(a);
           } else {
-            // 失败记录加蓝色重试按钮
             const retryBtn = document.createElement('button');
             retryBtn.className = 'btn btn-retry'; retryBtn.textContent = t('retry');
             retryBtn.onclick = () => retryBackup(log.repo_name, log.branch || '', retryBtn);
             tdAction.appendChild(retryBtn);
           }
-          // 所有记录都有删除按钮，失败记录按id删除
           const b = document.createElement('button');
           b.className = 'btn btn-delete'; b.textContent = t('delete');
           if (log.file_name) {
@@ -1698,121 +1689,98 @@ function adminPageHtml(dict) {
 }
 
 // ---------- API：日志 ----------
+
 async function handleGetLogs(request, env) {
   if (!isAuthed(request, env)) return new Response("Unauthorized", { status: 401 });
   try {
-    if (!env.DB) {
-      return new Response(JSON.stringify({ error: "D1 DB not configured" }),
-        { status: 500, headers: { "Content-Type": "application/json" } });
-    }
-    const { results } = await env.DB.prepare(
-      "SELECT * FROM backups ORDER BY created_at DESC LIMIT 50"
-    ).all();
-    return new Response(JSON.stringify({ logs: results }),
-      { headers: { "Content-Type": "application/json" } });
-  } catch (e) {
-    return new Response(JSON.stringify({ error: e.message }),
-      { status: 500, headers: { "Content-Type": "application/json" } });
-  }
+    const { results } = await env.DB.prepare("SELECT * FROM backups ORDER BY created_at DESC LIMIT 50").all();
+    return new Response(JSON.stringify({ logs: results }), { headers: { "Content-Type": "application/json" } });
+  } catch (e) { return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { "Content-Type": "application/json" } }); }
 }
-// 获取设置
+
 async function handleGetSettings(request, env) {
   if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     const { results } = await env.DB.prepare("SELECT key, value FROM settings").all();
     const settings = {};
-    for (const row of results) {
-      settings[row.key] = row.value;
-    }
-    // 如果没有设置过保留数量，返回默认值
-    if (!settings.backup_retain_count) {
-      settings.backup_retain_count = BACKUP_RETAIN_COUNT_DEFAULT.toString();
-    }
-    if (settings.backup_failed_retain_count === undefined) {
-      settings.backup_failed_retain_count = BACKUP_FAILED_RETAIN_COUNT_DEFAULT.toString();
-    }
+    for (const row of results) settings[row.key] = row.value;
+    if (!settings.backup_retain_count) settings.backup_retain_count = BACKUP_RETAIN_COUNT_DEFAULT.toString();
+    if (settings.backup_min_retain_count === undefined) settings.backup_min_retain_count = BACKUP_MIN_RETAIN_COUNT_DEFAULT.toString();
+    if (settings.backup_failed_retain_count === undefined) settings.backup_failed_retain_count = BACKUP_FAILED_RETAIN_COUNT_DEFAULT.toString();
+    if (settings.alert_webhook === undefined) settings.alert_webhook = "";
     return Response.json({ success: true, settings });
-  } catch (e) {
-    return Response.json({ success: false, message: e.message }, { status: 500 });
-  }
+  } catch (e) { return Response.json({ success: false, message: e.message }, { status: 500 }); }
 }
 
-// 保存设置
 async function handleSaveSettings(request, env) {
   if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     const body = await parseJson(request);
-    if (body.backup_paused === 'false' || body.r2_max_gb !== undefined) {
-      await env.DB.prepare("UPDATE settings SET value = 'false' WHERE key = 'backup_paused'").run();
-    }
-
-    if (body.r2_max_gb !== undefined) {
-      await env.DB.prepare(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES ('r2_max_gb', ?)"
-      ).bind(body.r2_max_gb.toString()).run();
-    }
-
+    if (body.backup_paused === 'false') await env.DB.prepare("UPDATE settings SET value = 'false' WHERE key = 'backup_paused'").run();
+    if (body.r2_max_gb !== undefined) await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('r2_max_gb', ?)").bind(body.r2_max_gb.toString()).run();
+    
+    let newN = null;
     if (body.backup_retain_count !== undefined) {
-      const retainCount = parseInt(body.backup_retain_count, 10);
-      if (Number.isFinite(retainCount) && retainCount >= 1) {
-        await env.DB.prepare(
-          "INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_retain_count', ?)"
-        ).bind(retainCount.toString()).run();
-      }
+      newN = parseInt(body.backup_retain_count, 10);
+      if (Number.isFinite(newN) && newN >= 1) await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_retain_count', ?)").bind(newN.toString()).run();
+      else newN = null;
     }
+    if (newN === null) newN = await getRetainCount(env);
 
+    if (body.backup_min_retain_count !== undefined) {
+      let newM = parseInt(body.backup_min_retain_count, 10);
+      if (!Number.isFinite(newM) || newM < 1) newM = 1;
+      if (newM > newN) newM = newN;
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_min_retain_count', ?)").bind(newM.toString()).run();
+    }
     if (body.backup_failed_retain_count !== undefined) {
       const failedRetainCount = parseInt(body.backup_failed_retain_count, 10);
-      if (Number.isFinite(failedRetainCount) && failedRetainCount >= 0) {
-        await env.DB.prepare(
-          "INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_failed_retain_count', ?)"
-        ).bind(failedRetainCount.toString()).run();
-      }
+      if (Number.isFinite(failedRetainCount) && failedRetainCount >= 0) await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_failed_retain_count', ?)").bind(failedRetainCount.toString()).run();
     }
-    
+    if (body.alert_webhook !== undefined) {
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_webhook', ?)").bind(body.alert_webhook).run();
+    }
+    if (body.worm_lock_days !== undefined) {
+      const lockDays = parseInt(body.worm_lock_days, 10);
+      if (Number.isFinite(lockDays) && lockDays >= 0 && lockDays <= 30) await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('worm_lock_days', ?)").bind(lockDays.toString()).run();
+    }    
     return Response.json({ success: true, errorCode: "errSettingsSaved" });
-  } catch (e) {
-    return Response.json({ success: false, message: e.message }, { status: 500 });
-  }
+  } catch (e) { return Response.json({ success: false, message: e.message }, { status: 500 }); }
 }
 
-// ---------- API：下载 ----------
+async function handleCheckSpace(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ success: false }, { status: 401 });
+  try {
+    await checkAndCleanSpace(env, 0);
+    return Response.json({ success: true });
+  } catch (e) { return Response.json({ success: true, stillPaused: true }); }
+}
+
 async function handleDownloadBackup(request, env) {
   if (!isAuthed(request, env)) return new Response("未授权访问", { status: 401 });
   const url = new URL(request.url);
   const fileName = url.searchParams.get("file");
-  if (!fileName) return new Response("缺少文件参数", { status: 400 });
-  if (!isValidBackupFileName(fileName)) return new Response("非法文件名", { status: 400 });
-
+  if (!fileName || !isValidBackupFileName(fileName)) return new Response("缺少文件参数或非法文件名", { status: 400 });
   if (!env.DB) return new Response("D1 DB not configured", { status: 500 });
-  const row = await env.DB.prepare(
-    "SELECT file_name FROM backups WHERE file_name = ? AND status IN ('done','success') LIMIT 1"
-  ).bind(fileName).first();
+  
+  const row = await env.DB.prepare("SELECT file_name FROM backups WHERE file_name = ? AND status IN ('done','success') LIMIT 1").bind(fileName).first();
   if (!row) return new Response("备份记录不存在", { status: 404 });
 
   try {
     const backupFile = await env.BUCKET.get(fileName);
     if (!backupFile) return new Response("备份文件不存在，可能已被删除", { status: 404 });
-
     const asciiFallback = fileName.replace(/[^\x20-\x7E]/g, "_");
     const disposition = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
-
     const headers = new Headers();
     headers.set("Content-Disposition", disposition);
     headers.set("Content-Type", backupFile.httpMetadata?.contentType || "application/gzip");
     headers.set("Content-Length", String(backupFile.size));
     return new Response(backupFile.body, { headers });
-  } catch (e) {
-    console.error("Download backup error:", e);
-    return new Response(`下载失败: ${e.message}`, { status: 500 });
-  }
+  } catch (e) { return new Response(`下载失败: ${e.message}`, { status: 500 }); }
 }
 
-// ---------- API：删除 ----------
 async function handleDeleteBackup(request, env) {
-  if (!isAuthed(request, env)) {
-    return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
-  }
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   const url = new URL(request.url);
   const fileName = url.searchParams.get("file");
   const idParam = url.searchParams.get("id");
@@ -1822,30 +1790,30 @@ async function handleDeleteBackup(request, env) {
   let row;
   if (idParam) {
     const id = parseInt(idParam, 10);
-    if (!Number.isFinite(id) || id <= 0) return Response.json({ success: false, errorCode: "errInvalidFileName" }, { status: 400 });
-    row = await env.DB.prepare(
-      "SELECT id, file_name, status FROM backups WHERE id = ? LIMIT 1"
-    ).bind(id).first();
+    row = await env.DB.prepare("SELECT id, file_name, status, created_at FROM backups WHERE id = ? LIMIT 1").bind(id).first();
   } else {
-    if (!isValidBackupFileName(fileName)) return Response.json({ success: false, errorCode: "errInvalidFileName" }, { status: 400 });
-    row = await env.DB.prepare(
-      "SELECT id, file_name, status FROM backups WHERE file_name = ? LIMIT 1"
-    ).bind(fileName).first();
+    row = await env.DB.prepare("SELECT id, file_name, status, created_at FROM backups WHERE file_name = ? LIMIT 1").bind(fileName).first();
   }
   if (!row) return Response.json({ success: false, errorCode: "errRecordNotFound" }, { status: 404 });
 
+  if (row.status === 'done' || row.status === 'success') {
+    const lockDays = await getWormLockDays(env);
+    if (lockDays > 0) {
+      const backupTime = new Date(row.created_at || Date.now()).getTime();
+      const expiryTime = backupTime + lockDays * 24 * 60 * 60 * 1000;
+      if (Date.now() < expiryTime) {
+        return Response.json({ success: false, errorCode: "wormProtected", params: { days: Math.ceil((expiryTime - Date.now()) / (1000 * 60 * 60 * 24)) } }, { status: 403 });
+      }
+    }
+  }
+
   try {
-    const deleteFileName = row.file_name;
-    if (deleteFileName && (row.status === 'done' || row.status === 'success')) {
-      await env.BUCKET.delete(deleteFileName);
+    if (row.file_name && (row.status === 'done' || row.status === 'success')) {
+      try { await env.BUCKET.delete(row.file_name); } catch (r2Error) { console.warn(`R2 删除失败: ${row.file_name}`, r2Error); }
     }
     await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
     return Response.json({ success: true, errorCode: "errDeleteSuccess" });
-  } catch (e) {
-    console.error("Delete backup error:", e);
-    return Response.json({ success: false, message: e.message }, { status: 500 });
-  }
+  } catch (e) { return Response.json({ success: false, message: e.message }, { status: 500 }); }
 }
 
 export default index_default;
-

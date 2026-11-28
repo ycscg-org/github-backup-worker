@@ -23,6 +23,11 @@ bucket_name = "github-backup-bucket" # 替换为你的 R2 Bucket Name
 binding = "KV"
 id = "7109ce428e324caa821c8bd2722a236b" # 替换为你自己创建的 KV 命名空间 ID
 
+[vars]
+# 这里填你需要备份的组织名称（如果你没有组织，留空即可）
+GITHUB_ORG_NAMES = "ycscg-org" # 替换为你自己组织名称（支持填多个组织，用逗号隔开）
+
+
 # 其他敏感环境变量提示 (通过 wrangler secret put 设置，不要硬编码在这里)
 # GITHUB_TOKEN: 你的 GitHub Personal Access Token
 # WEBHOOK_SECRET: GitHub Webhook 的 Secret

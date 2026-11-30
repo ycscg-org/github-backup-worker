@@ -1,34 +1,40 @@
 name = "github-backup-worker"
 main = "src/index.js"
-compatibility_date = "2024-01-01"
 
-# 自定义域名路由,替换为你在worker设置中绑定的域名
-# 如没你的worker没有绑定自定义域名，请用#注释掉以下三行内容。
+# 运行时行为版本：决定 Cloudflare Workers 采用哪套运行时语义。
+# 升级此项等于一次运行时升级，请单独提交并回归测试备份、下载、通知、面板四项功能。
+compatibility_date = "2026-11-30"
+
+# 自定义域名路由（可选）：替换为你在 Worker 中绑定的域名与所属 Zone。
+# 如果你的 Worker 没有绑定自定义域名，请把下面这三行用 # 注释掉。
 routes = [
   { pattern = "fkgit.ai99cn.com/*", zone_name = "ai99cn.com" }
 ]
 
-# 绑定 D1 数据库
+# 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 [[d1_databases]]
 binding = "DB"
 database_name = "github-backup-db"
 database_id = "66666f4a-d0f9-486d-8541-137199dd8468" # 替换为你的 D1 Database ID
 
-# 绑定 R2 存储桶
+# 绑定 R2 存储桶：填写你创建的桶名
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "github-backup-bucket" # 替换为你的 R2 Bucket Name
 
+
+# 绑定 KV 命名空间：控制台 Workers & Pages → KV 可看到 Namespace ID
 [[kv_namespaces]]
 binding = "KV"
 id = "7109ce428e324caa821c8bd2722a236b" # 替换为你自己创建的 KV 命名空间 ID
 
-[vars]
-# 这里填你需要备份的组织名称（如果你没有组织，留空即可）
-GITHUB_ORG_NAMES = "ycscg-org" # 替换为你自己组织名称（支持填多个组织，用逗号隔开）
+# 邮件发送绑定：仅"电子邮箱"通知渠道需要。
+# 未开通 Cloudflare Email Service 时保留此段也不影响其他渠道使用；
+# 开通后需重新部署一次才会生效。
+[[send_email]]
+name = "EMAIL"
 
-
-# 其他敏感环境变量提示 (通过 wrangler secret put 设置，不要硬编码在这里)
-# GITHUB_TOKEN: 你的 GitHub Personal Access Token
-# WEBHOOK_SECRET: GitHub Webhook 的 Secret
-# ADMIN_PASSWORD: 管理面板登录密码
+# 以下敏感变量请勿写在本文件中，改用 wrangler secret put <名称> 设置：
+#   WEBHOOK_SECRET  GitHub Webhook 的 Secret（必填）
+#   ADMIN_PASSWORD  管理面板登录密码（必填）
+#   GITHUB_TOKEN    可选的全局 GitHub Token（仅在账号/组织未单独绑定 Token 时作为兜底使用）

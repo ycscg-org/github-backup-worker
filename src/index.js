@@ -6,15 +6,120 @@ var BACKUP_MIN_RETAIN_COUNT_DEFAULT = 5;
 var BACKUP_FAILED_RETAIN_COUNT_DEFAULT = 10; 
 
 // ---------- 工具 ----------
-function getGithubToken(env, owner) {
-  if (!env.GITHUB_TOKEN_ORG) {
-    return env.GITHUB_TOKEN;
+// 按用户显式选择的通知渠道构造请求；不再隐式按域名猜平台
+// channel: dingtalk | slack | discord | feishu | serverchan | email | custom
+// 其中 email 不走 HTTP，改用 Cloudflare Email 绑定(env.EMAIL)，见 sendAlertNotification
+// target: 对 dingtalk 填 access_token；对 slack/discord/feishu/custom 填完整 Webhook URL；对 serverchan 填 SendKey
+// customTemplate: 仅 custom 时使用，格式 "Content-Type\n{{body模板含{{message}}}}",如 "application/json\n{"content":"{{message}}"}"
+function buildAlertPayload(channel, target, customTemplate, message, title) {
+  let contentType = 'text/plain';
+  let payload = message;
+  let url;
+
+  const esc = (s) => JSON.stringify(s); // JSON 字符串转义辅助
+
+  switch (channel) {
+    case 'dingtalk':
+      url = `https://oapi.dingtalk.com/robot/send?access_token=${encodeURIComponent(target)}`;
+      contentType = 'application/json';
+      payload = JSON.stringify({ msgtype: 'text', text: { content: message } });
+      break;
+
+    case 'slack':
+      url = target; // 完整 Webhook URL
+      contentType = 'application/json';
+      payload = JSON.stringify({ text: message });
+      break;
+
+    case 'discord':
+      url = target;
+      contentType = 'application/json';
+      payload = JSON.stringify({ content: message });
+      break;
+
+    case 'feishu':
+      url = target;
+      contentType = 'application/json';
+      payload = JSON.stringify({ msg_type: 'text', content: { text: message } });
+      break;
+
+    case 'serverchan':
+      url = `https://sctapi.ftqq.com/${encodeURIComponent(target)}.send`;
+      contentType = 'application/x-www-form-urlencoded';
+      payload = `title=${encodeURIComponent(title)}&desp=${encodeURIComponent(message)}`;
+      break;
+
+    case 'custom':
+    default:
+      url = target;
+      if (customTemplate && customTemplate.includes('\n')) {
+        const idx = customTemplate.indexOf('\n');
+        contentType = customTemplate.slice(0, idx).trim() || 'application/json';
+        let tpl = customTemplate.slice(idx + 1);
+        payload = tpl.replace(/\{\{message\}\}/g, JSON.stringify(message).slice(1, -1))
+                     .replace(/\{\{title\}\}/g, JSON.stringify(title).slice(1, -1));
+      } else if (customTemplate && customTemplate.trim()) {
+        // 只填了 Content-Type，没填 body 模板 → 纯文本 body
+        contentType = customTemplate.trim();
+        payload = message;
+      } else {
+        contentType = 'text/plain';
+        payload = message;
+      }
+      break;
   }
-  const orgs = (env.GITHUB_ORG_NAMES || "").split(",").map(s => s.trim().toLowerCase());
-  if (orgs.includes(owner.toLowerCase())) {
-    return env.GITHUB_TOKEN_ORG;
+
+  return { url, contentType, payload };
+}
+
+// 统一发送入口：邮件走 Cloudflare Email 绑定(env.EMAIL)，其余渠道走 HTTP fetch
+// emailFrom: 仅 email 渠道使用，必须是本 Cloudflare 账号域名下的发件地址
+async function sendAlertNotification(env, channel, target, customTemplate, emailFrom, message, title) {
+  if (channel === 'email') {
+    if (!env.EMAIL) throw new Error('EMAIL_NOT_BOUND');
+    const from = (emailFrom || '').trim();
+    if (!from) throw new Error('EMAIL_FROM_MISSING');
+    const to = (target || '').split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
+    if (to.length === 0) throw new Error('EMAIL_TO_MISSING');
+    await env.EMAIL.send({ from, to, subject: title, text: message });
+    return { ok: true, status: 200, text: 'sent' };
   }
-  return env.GITHUB_TOKEN;
+  const { url, contentType, payload } = buildAlertPayload(channel, target, customTemplate, message, title);
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': contentType }, body: payload });
+  return { ok: res.ok, status: res.status, text: res.statusText };
+}
+
+async function getGithubToken(env, owner) {
+  try {
+    const setting = await env.DB.prepare("SELECT value FROM settings WHERE key = 'org_token_map'").first();
+    if (setting && setting.value) {
+      const map = JSON.parse(setting.value);
+      const secretKey = map[owner.toLowerCase()];
+      if (secretKey && env[secretKey]) {
+        return env[secretKey];
+      }
+    }
+  } catch (e) {
+    console.error("读取组织Token映射失败:", e);
+  }
+  
+  // 如果全局 GITHUB_TOKEN 没设置，返回空字符串，交给请求头处理
+  return env.GITHUB_TOKEN || "";
+}
+
+// 只查组织绑定映射，不回退全局 Token。用于"全量备份组织"的准入校验
+async function getOrgBoundSecretKey(env, owner) {
+  try {
+    const setting = await env.DB.prepare("SELECT value FROM settings WHERE key = 'org_token_map'").first();
+    if (setting && setting.value) {
+      const map = JSON.parse(setting.value);
+      const secretKey = map[owner.toLowerCase()];
+      if (secretKey) return secretKey;
+    }
+  } catch (e) {
+    console.error("读取组织Token映射失败:", e);
+  }
+  return null;
 }
 
 function timingSafeEqual(a, b) {
@@ -136,7 +241,12 @@ var index_default = {
     if (pathname === "/api/settings" && request.method === "POST") return await handleSaveSettings(request, env);
     if (pathname === "/api/settings/check-space" && request.method === "POST") return await handleCheckSpace(request, env);
     if (pathname === "/api/backup/audit" && request.method === "POST") return await handleAuditBackups(request, env);
-
+    if (pathname === "/api/settings/test-webhook" && request.method === "POST") {
+      return await handleTestWebhook(request, env);
+    }
+    if (pathname === "/api/settings/check-secret" && request.method === "POST") {
+      return await handleCheckSecret(request, env);
+    }
     return new Response("Not Found", { status: 404 });
   }
 };
@@ -190,6 +300,62 @@ async function hmacSha256Hex(secret, data) {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, enc.encode(data));
   return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- Webhook 测试 ----------
+async function handleTestWebhook(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
+  try {
+    const body = await parseJson(request);
+    const alertChannel = (body.alert_channel || "dingtalk").trim();
+    const alertTarget = (body.alert_webhook || "").trim();
+    const alertTemplate = (body.alert_template || "").trim();
+    const alertEmailFrom = (body.alert_email_from || "").trim();
+    
+    if (!alertTarget) {
+      return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
+    }
+    // 邮件渠道：必须先绑定 EMAIL、填发件地址、收件地址含 @
+    if (alertChannel === 'email') {
+      if (!env.EMAIL) return Response.json({ success: false, errorCode: "errEmailNotBound" }, { status: 500 });
+      if (!alertEmailFrom) return Response.json({ success: false, errorCode: "errMissingEmailFrom" }, { status: 400 });
+      if (!alertTarget.includes('@')) return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
+    }
+    // 只有完整 URL 类型才校验 http 开头；钉钉填 access_token 不带 http、serverchan 填 sendkey 也不带
+    if (["slack","discord","feishu","custom"].includes(alertChannel) && !alertTarget.startsWith("http")) {
+      return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
+    }
+
+    const testMsg = "✅ This is a test message from GitHub Backup Worker. / 这是一条来自 GitHub Backup Worker 的测试消息。";
+    const testTitle = "✅ Test / 测试成功";
+    const sendResult = await sendAlertNotification(env, alertChannel, alertTarget, alertTemplate, alertEmailFrom, testMsg, testTitle);
+
+    if (sendResult.ok) {
+      return Response.json({ success: true });
+    } else {
+      return Response.json({ success: false, errorCode: "errWebhookFailed", params: { status: sendResult.status, text: sendResult.text } }, { status: 500 });
+    }
+  } catch (e) {
+    return Response.json({ success: false, errorCode: "errWebhookNetwork", params: { msg: e.message } }, { status: 500 });
+  }
+}
+
+async function handleCheckSecret(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
+  try {
+    const body = await parseJson(request);
+    const secretKey = body.secretKey;
+    if (!secretKey) return Response.json({ success: false, errorCode: "errMissingSecretKey" }, { status: 400 });
+    
+    // 检查环境变量中是否真的有这个键
+    if (env[secretKey] !== undefined && env[secretKey] !== "") {
+      return Response.json({ success: true });
+    } else {
+      return Response.json({ success: false, errorCode: "errSecretNotFound" }, { status: 404 });
+    }
+  } catch (e) {
+    return Response.json({ success: false, message: e.message }, { status: 500 });
+  }
 }
 
 // ---------- 状态查询 ----------
@@ -296,17 +462,25 @@ async function handleTriggerBackup(request, env, ctx) {
       return Response.json({ success: false, errorCode: "errRepoFormat" }, { status: 400 });
     }
 
-    // 👇 前置拦截：只拦截因用户输入错误导致的 404，放行系统级故障（如 401）
-    const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
+    // 前置拦截：先带 Token 查，如果没权限，以游客身份再查一次
+    let repoRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
       headers: {
-        "Authorization": `token ${getGithubToken(env, owner)}`,
+        "Authorization": `token ${await getGithubToken(env, owner)}`,
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "github-backup-worker-cloudflare"
       }
     });
 
+    if (repoRes.status === 404 || repoRes.status === 401) {
+      repoRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
+        headers: {
+          "Accept": "application/vnd.github.v3+json",
+          "User-Agent": "github-backup-worker-cloudflare"
+        }
+      });
+    }
+
     if (repoRes.status === 404) {
-      // 仓库不存在或没权限，直接弹窗，不落库
       return Response.json({ 
         success: false, 
         errorCode: 'errRepoNotFoundMsg', 
@@ -386,40 +560,62 @@ async function handleSyncOrg(request, env, ctx) {
 
     if (!orgName) return Response.json({ success: false, errorCode: "errInputOrgName" }, { status: 400 });
 
+    // 👇 组织全量备份准入：必须有该组织的绑定记录，不回退全局 Token
+    const boundSecretKey = await getOrgBoundSecretKey(env, orgName);
+    if (!boundSecretKey) {
+      return Response.json({ 
+        success: false, 
+        errorCode: "errOrgBackupRequiresToken" 
+      }, { status: 403 });
+    }
+
+    const token = env[boundSecretKey] || "";
+    if (!token) {
+      // 绑定存在但环境变量里没有这个 Secret（可能被删了），也不能继续
+      return Response.json({ success: false, errorCode: "errSecretNotFound" }, { status: 400 });
+    }
+
     const checkRes = await fetch(`https://api.github.com/orgs/${orgName}/repos?per_page=1`, {
-      headers: { "Authorization": `token ${getGithubToken(env, orgName)}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+      headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
     });
 
     if (checkRes.status === 404) return Response.json({ success: false, errorCode: 'errOrgNotFoundMsg', params: { org: orgName } }, { status: 404 });
     if (!checkRes.ok && checkRes.status !== 403) return Response.json({ success: false, message: `GitHub API error: ${checkRes.status}` }, { status: 500 });
+    const scopesHeader = checkRes.headers.get('x-oauth-scopes');
+    const hasRepoScope = !scopesHeader ? true : scopesHeader.split(',').map(s => s.trim()).includes('repo');
 
     if (env.KV) {
       await env.KV.delete('sync_result');
       await env.KV.put('sync_result', JSON.stringify({ status: 'pending' }), { expirationTtl: 300 });
     }
 
-    ctx.waitUntil(performOrgSync(env, orgName, limit));
+    ctx.waitUntil(performOrgSync(env, orgName, limit, hasRepoScope));
     return Response.json({ success: true, message: `Task submitted for ${orgName}` });
   } catch (e) {
     return Response.json({ success: false, message: e.message }, { status: 500 });
   }
 }
 
-async function performOrgSync(env, orgName, limit) {
+async function performOrgSync(env, orgName, limit, hasRepoScope = true) {
   let successCount = 0; let failedCount = 0; let skipped = 0;
   try {
     if ((await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first())?.value === 'true') throw new Error("errTaskTerminated");
 
+    const boundSecretKey = await getOrgBoundSecretKey(env, orgName);
+    if (!boundSecretKey) throw new Error("errOrgBackupRequiresToken");
+    const orgToken = env[boundSecretKey] || "";
+    if (!orgToken) throw new Error("errSecretNotFound");
+
     const res = await fetch(`https://api.github.com/orgs/${orgName}/repos?per_page=100&sort=updated`, {
-      headers: { "Authorization": `token ${getGithubToken(env, orgName)}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+      headers: { "Authorization": `token ${orgToken}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
     });
 
     if (!res.ok) throw new Error(`errOrgFetchFailed|${res.status}|${res.statusText}`);
     const repos = await res.json();
-    
+
     for (const repo of repos) {
       if ((await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first())?.value === 'true') throw new Error("errTaskAborted");
-      if (successCount + failedCount >= limit) break; 
+      if (successCount + failedCount >= limit) break;
 
       const existing = await env.DB.prepare("SELECT created_at FROM backups WHERE repo_name = ? AND status IN ('done','success') ORDER BY created_at DESC LIMIT 1").bind(repo.full_name).first();
       if (existing) {
@@ -429,7 +625,7 @@ async function performOrgSync(env, orgName, limit) {
       }
 
       try {
-        const result = await performBackup(env, repo.owner.login, repo.name, repo.default_branch || "main", repo.clone_url);
+        const result = await performBackup(env, repo.owner.login, repo.name, repo.default_branch || "main", repo.clone_url, orgToken);
         if (result.status === 'done') successCount++; else failedCount++;
       } catch (e) { failedCount++; }
     }
@@ -439,18 +635,24 @@ async function performOrgSync(env, orgName, limit) {
       return;
     }
 
-    if (env.KV) await env.KV.put('sync_result', JSON.stringify({ status: 'done', successCount, failedCount, skipped, total: successCount + failedCount, org: orgName }), { expirationTtl: 300 });
+    // 👇 成功分支：warning 加在这里
+    if (env.KV) await env.KV.put('sync_result', JSON.stringify({
+      status: 'done',
+      successCount, failedCount, skipped,
+      total: successCount + failedCount,
+      org: orgName,
+      warning: hasRepoScope ? null : 'errTokenNoRepoScope'
+    }), { expirationTtl: 300 });
+
   } catch (e) {
     console.error("全量备份组织失败:", e);
-    
+
     let errCode = e.message;
-    // 👇 如果是拉取列表失败（包含状态码），直接原样拼接
     if (errCode.startsWith('errOrgFetchFailed|')) {
       const parts = errCode.split('|');
       errCode = `获取组织仓库列表失败: ${parts[1]} ${parts[2]}`;
     }
 
-    // 1. 写入 D1 数据库
     try {
       await env.DB.prepare(
         "INSERT INTO backups (repo_name, branch, file_name, file_size, status, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -459,7 +661,6 @@ async function performOrgSync(env, orgName, limit) {
       console.error("组织失败信息落库失败:", dbErr);
     }
 
-    // 2. 写入 KV 让前端弹窗展示
     if (env.KV) {
       await env.KV.put('sync_result', JSON.stringify({ 
         status: 'error', 
@@ -605,14 +806,13 @@ async function cleanupOldBackups(env, repoFullName, branch) {
 }
 
 // ---------- 备份执行 ----------
-async function performBackup(env, owner, repoName, branch, cloneUrl) {
+async function performBackup(env, owner, repoName, branch, cloneUrl, tokenOverride) {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const fileName = `${owner}-${repoName}-${branch}-${timestamp}.tar.gz`;
   const repoFullName = `${owner}/${repoName}`;
   let status = "error"; let errorMsg = ""; let fileSize = 0;
   
   try {
-    if (!env.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is not configured");
     if (!env.BUCKET) throw new Error("R2 BUCKET binding is missing");
 
     const pauseCheck = await env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_paused'").first();
@@ -620,7 +820,7 @@ async function performBackup(env, owner, repoName, branch, cloneUrl) {
 
     await checkAndCleanSpace(env, 1024 * 100);
 
-    const token = getGithubToken(env, owner);
+    const token = (typeof tokenOverride === 'string') ? tokenOverride : await getGithubToken(env, owner);
     let commitSha = "unknown";
     try {
       const commitRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}/commits/${branch}`, {
@@ -630,13 +830,40 @@ async function performBackup(env, owner, repoName, branch, cloneUrl) {
     } catch (e) {}
 
     const tarballUrl = `https://api.github.com/repos/${owner}/${repoName}/tarball/refs/heads/${branch}`;
-    const response = await fetch(tarballUrl, {
-      headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
-    });
     
+    // 智能构建请求头
+    const requestHeaders = {
+      "Accept": "application/vnd.github.v3+json",
+      "User-Agent": "github-backup-worker-cloudflare"
+    };
+    if (token) {
+      requestHeaders["Authorization"] = `token ${token}`;
+    }
+
+    // 第一次尝试：有 Token 就带上，没 Token 就是游客请求
+    let response = await fetch(tarballUrl, { headers: requestHeaders });
+    
+    // 如果失败（比如 Token 没权限但其实是公开库），以纯游客身份再试一次
+    if (!response.ok && token && (response.status === 404 || response.status === 401)) {
+      response = await fetch(tarballUrl, {
+        headers: { 
+          "Accept": "application/vnd.github.v3+json", 
+          "User-Agent": "github-backup-worker-cloudflare" 
+        }
+      });
+    }
+    
+    // 如果重试后依然失败，抛出精准错误（写入失败日志）
     if (!response.ok) {
       if (response.status === 404) {
+        // 带 Token 仍 404，大概率是私有库权限不足；无 Token 则是仓库不存在
+        if (token) {
+          throw new Error("errRepoAccessDenied|" + repoFullName);
+        }
         throw new Error("errRepoNotFoundMsg|" + repoFullName);
+      }
+      if (response.status === 401) {
+        throw new Error("errGithubTokenExpired");
       }
       throw new Error(`errGithubApi|${response.status}`);
     }
@@ -692,31 +919,20 @@ async function performBackup(env, owner, repoName, branch, cloneUrl) {
     status = "error"; 
     errorMsg = e.message;
     
-    // 👇 新增：发送失败通知
+    // 发送失败通知（按用户显式选择的渠道）
     try {
-      const setting = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_webhook'").first();
-      if (setting && setting.value) {
-        const alertUrl = setting.value;
-        let payload, contentType;
-
-        // 判断是否为 Server酱 / PushPlus，使用表单格式
-        if (alertUrl.includes('sctapi.ftqq.com') || alertUrl.includes('pushplus.plus')) {
-          contentType = "application/x-www-form-urlencoded";
-          payload = `title=${encodeURIComponent('🚨 GitHub灾备告警')}&desp=${encodeURIComponent(`仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`)}`;
-        } else {
-          // 飞书、钉钉、Slack、Discord 等使用 JSON 格式
-          contentType = "application/json";
-          payload = JSON.stringify({
-            msgtype: "text",
-            text: { content: `🚨 [GitHub灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}` }
-          });
-        }
-
-        await fetch(alertUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': contentType },
-          body: payload
-        });
+      const chRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_channel'").first();
+      const tgtRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_webhook'").first();
+      const tplRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_template'").first();
+      const fromRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_from'").first();
+      const channel = (chRow && chRow.value) ? chRow.value : 'dingtalk';
+      const target = (tgtRow && tgtRow.value) ? tgtRow.value.trim() : '';
+      const tpl = (tplRow && tplRow.value) ? tplRow.value : '';
+      const emailFrom = (fromRow && fromRow.value) ? fromRow.value.trim() : '';
+      if (target) {
+        const msg = `🚨 [GitHub 灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`;
+        const title = "🚨 GitHub灾备告警";
+        await sendAlertNotification(env, channel, target, tpl, emailFrom, msg, title);
       }
     } catch (alertError) {
       console.error("发送告警失败，不影响备份主流程:", alertError);
@@ -790,7 +1006,7 @@ async function handleAdminUI(request, env) {
 
 function loginPageHtml(dict) {
   return `<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title data-i18n="headerTitle">GitHub 仓库备份管理</title>
+<html><head><meta charset="UTF-8"><title data-i18n="headerTitle">GitHub Backup Worker on Cloudflare</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAFb0lEQVR42q2XXYhd1RXHf2vtcz/m3jszGUlCmERJg9GY+oVgQi3FokXa2mIgNiKKtk8FkRYUQfRFEAUf9CUPFhQLfSlYS2yttbXYUkkUUvxo1IeIJqIGa0rinTv33rln37P36sO5n5nM5E7qhgOHfdZZ67/+a6291pYYozGyRAQzw2xs+/9eIjLQPbZvZgaGGZgZWZZ97cZHQSRJMgZGYowmIoSQ4X0X59xA6OtcZkYWAiHLKBaLqGoOKsZoZkaaphSLRZxzkyslZ0qYHGwWMnzqKZfLiAgqInjvUdU1Ge8bXotxgMQlOOfw3ucAYoyEECgUCmv2/HjrJJ+0To7tTbIKhQJZlhFjJIkx5slwHjH31gU7v2SMljuenE/J9Wm/tLZ52d7ELEbLGTiXYDQwgz5B/XeVkSQ0IMazuQq9bF+mtyefnMu4St+CDZUixAiq0ncf1pDA/XCb2coAzEDFeP+zLq+8G/nwC8MQdszDD69Wdm4p9BAq6ZF3SF/7K1KuYBbBDCmVSa64ktLub6OrVcXKnkee/ptn/1+MehvW1wTD+PM78Nw/Aj//XuTemxyKEo4eJf31s8jcOiwEBCGmHUQEv+8OZu57MPd6xPPBybg8NnnYfvuG5/E/wNb18Ohtyre25xS/8WHGE380mh0ZFIBUKkipSGHPT5i69XYIgfDFCZb2P4U/8DzpD35M+ZtXDJWvxICRf/+qmfH0q8a6ivDkXcKubaWBzK27HdddkjE/lxCzmOe+GeZTdG6O4oUX5YJbv4E//CbhgyPY6VPDuI7kwDIAMYJTePt45NhJ2Lsbdm0r0Q3g1FDJFczP5b9pYsNDSB1xoU73v1/mDJw4QXbodfTSHSQ7duYGet6Plv1Zc+A/C+CDcPEmIRokCq008sgLXVopOIFgxvx04OF9NTRGpDZN95WXqB/4Xa6k00HMKP7ifgobNo7RvyID/VUq5N620n69QxbgXx9HFtpC4uB0U7h4Q78MldjpULh2N8VrdmExYl1P9+A/8b/aT7M2Q+2WvQMQKzLQB3bZZmF2Sjh01PBZoJgkVErK7+8rkjg41QjsfSowVwUFTATSDsnlV1G986dY72hIb7yJxbv24Q88T7z5FjRZ7u9YSqrkJXjZ5oTrdxpvH1Mee9Gz1A0UE1g/nbCu4jh4FE42lO2bbFC2IoKdcRrbYgOcQ2IcJOBEIVBRHtqT8NGXXZ55TXn3E893dgjlBP79aeTVI8qF6427v9v7PQakWCK8dZhGu51XxVKb7NDr2FencXfcjRYK5y7DPgtmsHVDwm/ugSf/lPH3D+CtY7mnM1PKDZfDAz9K2D6fnwUiArUa8fjHhPeO5Eyo4jZuovzLB6je+bOxhjKaA+K9t06nQ61WG6Nm0AeIfH468OkpCBE2z8G2jQ5QYjRUhazVJC7Uc7pF8xNFBJmdwxWLy/qkmVGv16lUKiv3gj4ThrLlAmXLBeMKzKzHppFUa1CtnWVwAUJYtVElq3etPJvNckYGHVaEZfOLwZnTibBKl5QJAIwCcSMGLWtgcWGoBUPcLOJm1jCRjACYeCKyCKKE1ptY42XQUo4hdJCZm0lmvz+QmXg2yLLMFhcXmZ6enngqNlZl9ZwrhEC9vsDs7AzqnENV6XQ6a5gJDbE4/qxhOl1qL6EqOOdQM6NcLtNut/HeTwwB0fFnQv/TNKXZajI1NTW8GQEsLS3RaDSYqlSoVio451YZ1W2EdDsjCLYMjJkRQqDdbtNsNZmZnqFarY5eTnOhNE1pLDbodjOw/tQrPXpl0PvXNIJLr0oQVJVarTbwfoyB0XG52+3ivSe/tAw9FpFhuQ8rcDiyn/GtL9K/9jlVtJfoMUZUlf8BqsOeGwr0XCYAAAAASUVORK5CYII=">
 </head>
 
@@ -885,7 +1101,7 @@ function loginPageHtml(dict) {
 function adminPageHtml(dict) {
   return `<!DOCTYPE html>
 <!-- v${WORKER_VERSION} -->
-<html lang="zh-CN"><head><meta charset="UTF-8"><title data-i18n="headerTitle">GitHub 仓库备份管理</title>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title data-i18n="headerTitle">GitHub Backup Worker on Cloudflare</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAFb0lEQVR42q2XXYhd1RXHf2vtcz/m3jszGUlCmERJg9GY+oVgQi3FokXa2mIgNiKKtk8FkRYUQfRFEAUf9CUPFhQLfSlYS2yttbXYUkkUUvxo1IeIJqIGa0rinTv33rln37P36sO5n5nM5E7qhgOHfdZZ67/+a6291pYYozGyRAQzw2xs+/9eIjLQPbZvZgaGGZgZWZZ97cZHQSRJMgZGYowmIoSQ4X0X59xA6OtcZkYWAiHLKBaLqGoOKsZoZkaaphSLRZxzkyslZ0qYHGwWMnzqKZfLiAgqInjvUdU1Ge8bXotxgMQlOOfw3ucAYoyEECgUCmv2/HjrJJ+0To7tTbIKhQJZlhFjJIkx5slwHjH31gU7v2SMljuenE/J9Wm/tLZ52d7ELEbLGTiXYDQwgz5B/XeVkSQ0IMazuQq9bF+mtyefnMu4St+CDZUixAiq0ncf1pDA/XCb2coAzEDFeP+zLq+8G/nwC8MQdszDD69Wdm4p9BAq6ZF3SF/7K1KuYBbBDCmVSa64ktLub6OrVcXKnkee/ptn/1+MehvW1wTD+PM78Nw/Aj//XuTemxyKEo4eJf31s8jcOiwEBCGmHUQEv+8OZu57MPd6xPPBybg8NnnYfvuG5/E/wNb18Ohtyre25xS/8WHGE380mh0ZFIBUKkipSGHPT5i69XYIgfDFCZb2P4U/8DzpD35M+ZtXDJWvxICRf/+qmfH0q8a6ivDkXcKubaWBzK27HdddkjE/lxCzmOe+GeZTdG6O4oUX5YJbv4E//CbhgyPY6VPDuI7kwDIAMYJTePt45NhJ2Lsbdm0r0Q3g1FDJFczP5b9pYsNDSB1xoU73v1/mDJw4QXbodfTSHSQ7duYGet6Plv1Zc+A/C+CDcPEmIRokCq008sgLXVopOIFgxvx04OF9NTRGpDZN95WXqB/4Xa6k00HMKP7ifgobNo7RvyID/VUq5N620n69QxbgXx9HFtpC4uB0U7h4Q78MldjpULh2N8VrdmExYl1P9+A/8b/aT7M2Q+2WvQMQKzLQB3bZZmF2Sjh01PBZoJgkVErK7+8rkjg41QjsfSowVwUFTATSDsnlV1G986dY72hIb7yJxbv24Q88T7z5FjRZ7u9YSqrkJXjZ5oTrdxpvH1Mee9Gz1A0UE1g/nbCu4jh4FE42lO2bbFC2IoKdcRrbYgOcQ2IcJOBEIVBRHtqT8NGXXZ55TXn3E893dgjlBP79aeTVI8qF6427v9v7PQakWCK8dZhGu51XxVKb7NDr2FencXfcjRYK5y7DPgtmsHVDwm/ugSf/lPH3D+CtY7mnM1PKDZfDAz9K2D6fnwUiArUa8fjHhPeO5Eyo4jZuovzLB6je+bOxhjKaA+K9t06nQ61WG6Nm0AeIfH468OkpCBE2z8G2jQ5QYjRUhazVJC7Uc7pF8xNFBJmdwxWLy/qkmVGv16lUKiv3gj4ThrLlAmXLBeMKzKzHppFUa1CtnWVwAUJYtVElq3etPJvNckYGHVaEZfOLwZnTibBKl5QJAIwCcSMGLWtgcWGoBUPcLOJm1jCRjACYeCKyCKKE1ptY42XQUo4hdJCZm0lmvz+QmXg2yLLMFhcXmZ6enngqNlZl9ZwrhEC9vsDs7AzqnENV6XQ6a5gJDbE4/qxhOl1qL6EqOOdQM6NcLtNut/HeTwwB0fFnQv/TNKXZajI1NTW8GQEsLS3RaDSYqlSoVio451YZ1W2EdDsjCLYMjJkRQqDdbtNsNZmZnqFarY5eTnOhNE1pLDbodjOw/tQrPXpl0PvXNIJLr0oQVJVarTbwfoyB0XG52+3ivSe/tAw9FpFhuQ8rcDiyn/GtL9K/9jlVtJfoMUZUlf8BqsOeGwr0XCYAAAAASUVORK5CYII=">
 </head>
 
@@ -913,12 +1129,26 @@ function adminPageHtml(dict) {
 <div class="container">
   <!-- 顶部标题栏 -->
   <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e1e4e8; padding-bottom: 12px; margin-bottom: 20px;">
-    <h1 style="margin: 0; font-size: 24px; color: #24292e;" data-i18n="headerTitle">GitHub 仓库备份管理</h1>
+    
+    <!-- 左侧：标题 -->
+    <div style="flex: 1;">
+      <h1 style="margin: 0; font-size: 24px; color: #24292e;" data-i18n="headerTitle">GitHub Backup Worker on Cloudflare</h1>
+    </div>
+    
+    <!-- 中间：GBW 字符和版本号 -->
     <div style="display: flex; align-items: center; gap: 10px;">
       <div style="font-size: 22px; font-weight: 900; letter-spacing: 1px; font-family: -apple-system, sans-serif;">
         <span style="color: #007bff;">G</span><span style="color: #d73a49;">B</span><span style="color: #28a745;">W</span>
       </div>
       <span style="background: #e1e4e8; color: #586069; padding: 4px 10px; border-radius: 12px; font-size: 13px; font-weight: 600;">v${WORKER_VERSION}</span>
+    </div>
+    
+    <!-- 右侧：语言切换 -->
+    <div style="flex: 1; display: flex; justify-content: flex-end;">
+      <div style="display:flex; gap:4px;" class="lang-switcher">
+        <button id="langZh" onclick="setLang('zh')" data-lang-btn="zh" style="padding:4px 10px;border:1px solid #ccc;border-radius:4px;cursor:pointer;"></button>
+        <button id="langEn" onclick="setLang('en')" data-lang-btn="en" style="padding:4px 10px;border:1px solid #ccc;border-radius:4px;cursor:pointer;"></button>
+      </div>
     </div>
   </div>
 
@@ -936,6 +1166,7 @@ function adminPageHtml(dict) {
     <button class="refresh-btn" id="refreshBtn" onclick="loadLogs()" data-i18n="refreshLogs" style="margin-left:auto;"></button>
     <button class="refresh-btn" id="logoutBtn" style="background:#6c757d;" onclick="logout()" data-i18n="logout"></button>
   </div>
+  
   <div style="margin-top: 16px; padding: 12px; background: #fff8c5; border: 1px solid #d4a72c; border-radius: 6px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
     <strong id="fullBackupTitle" data-i18n="fullBackupTitle"></strong>
     <input id="syncOrgName" type="text" data-i18n-placeholder="orgPlaceholder" style="padding: 6px 12px; border: 1px solid #ccc; border-radius: 4px; width: 180px;" />
@@ -947,47 +1178,92 @@ function adminPageHtml(dict) {
     <button id="startFullBackupBtn" onclick="syncOrganization()" data-i18n="startFullBackup" style="padding: 6px 16px; background: #d73a49; color: #fff; border: none; border-radius: 4px; cursor: pointer;"></button>
     <span id="fullBackupHint" data-i18n="fullBackupHint" style="font-size: 12px; color: #666; width: 100%;"></span>
   </div>
-  <div style="margin-top: 16px; padding: 12px; background: #eef2f5; border: 1px solid #cbd5e1; border-radius: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-    <strong id="settingsTitle" data-i18n="settingsTitle" style="white-space: nowrap;"></strong>
-    
-    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
-      <span id="r2MaxSpaceLabel" data-i18n="r2MaxSpace"></span>
-      <input id="r2MaxGb" type="number" step="0.5" value="8" min="1" max="1000" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
-      <span id="gbUnitLabel" data-i18n="gbUnit"></span>
-    </label>
-    
-    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
-      <span id="retainCountLabel" data-i18n="retainCount"></span>
-      <input id="backupRetainCount" type="number" value="5" min="1" max="100" oninput="if(parseInt(this.value) < parseInt(document.getElementById('minRetainCount').value)) document.getElementById('minRetainCount').value = this.value;" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
-      <span id="backupsUnitLabel" data-i18n="backupsUnit"></span>
-    </label>
-    
-    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
-      <span id="minRetainCountLabel" data-i18n="minRetainCount"></span>
-      <input id="minRetainCount" type="number" value="5" min="1" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" oninput="syncMinRetain(this)" />
-      <span id="minBackupsUnitLabel" data-i18n="backupsUnit"></span>
-    </label>
-    
-    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
-      <span id="failedRetainCountLabel" data-i18n="failedRetainCount"></span>
-      <input id="failedRetainCount" type="number" value="10" min="0" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
-      <span id="recordsUnitLabel" data-i18n="recordsUnit"></span>
-    </label>
 
-    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
-      <span id="lockDaysLabel" data-i18n="lockDays"></span>
-      <input id="lockDays" type="number" value="0" min="0" max="30" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 45px;" />
-      <span id="lockDaysUnitLabel" data-i18n="lockDaysUnit"></span>
-    </label>
-
-    <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
-      <span id="alertWebhookLabel" data-i18n="alertWebhook"></span>
-      <input id="alertWebhook" type="text" data-i18n-placeholder="alertWebhookPlaceholder" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 400px;" />
-    </label>
+  <!-- 系统设置区 -->
+  <div style="margin-top: 16px; padding: 12px; background: #eef2f5; border: 1px solid #cbd5e1; border-radius: 6px; display: flex; flex-direction: column; gap: 10px;">
     
-    <button id="saveSettingsBtn" onclick="saveSettings()" data-i18n="save" style="padding: 4px 10px; background: #475569; color: #fff; border: none; border-radius: 4px; cursor: pointer; white-space: nowrap;"></button>
-    <span id="settingsHint" data-i18n="settingsHint" style="font-size: 12px; color: #666; width: 100%; margin-top: 4px;"></span>
+    <!-- 第一行：系统设置标题 + 前 4 个数字配置 -->
+    <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+      <strong id="settingsTitle" data-i18n="settingsTitle" style="white-space: nowrap;"></strong>
+      
+      <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+        <span id="r2MaxSpaceLabel" data-i18n="r2MaxSpace"></span>
+        <input id="r2MaxGb" type="number" step="0.5" value="8" min="1" max="1000" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" />
+        <span id="gbUnitLabel" data-i18n="gbUnit"></span>
+      </label>
+      
+      <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+        <span id="retainCountLabel" data-i18n="retainCount"></span>
+        <input id="backupRetainCount" type="number" value="5" min="1" max="100" oninput="if(parseInt(this.value) < parseInt(document.getElementById('minRetainCount').value)) document.getElementById('minRetainCount').value = this.value;" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" />
+        <span id="backupsUnitLabel" data-i18n="backupsUnit"></span>
+      </label>
+      
+      <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+        <span id="minRetainCountLabel" data-i18n="minRetainCount"></span>
+        <input id="minRetainCount" type="number" value="5" min="1" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" oninput="syncMinRetain(this)" />
+        <span id="minBackupsUnitLabel" data-i18n="backupsUnit"></span>
+      </label>
+      
+      <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+        <span id="failedRetainCountLabel" data-i18n="failedRetainCount"></span>
+        <input id="failedRetainCount" type="number" value="10" min="0" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" />
+        <span id="recordsUnitLabel" data-i18n="recordsUnit"></span>
+      </label>
+    </div>
+
+    <!-- 第二行：灾备锁定天数 + Webhook 配置 + 测试/保存按钮 -->
+    <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+      <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+        <span id="lockDaysLabel" data-i18n="lockDays"></span>
+        <input id="lockDays" type="number" value="0" min="0" max="30" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" />
+        <span id="lockDaysUnitLabel" data-i18n="lockDaysUnit"></span>
+      </label>
+
+      <label style="font-size: 13px; display:flex; align-items:center; gap:4px; flex: 1; min-width: 460px;">
+        <span id="alertWebhookLabel" data-i18n="alertWebhook" style="white-space: nowrap;"></span>
+        <select id="alertChannel" onchange="toggleCustomTemplate()" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px;">
+          <option value="dingtalk" data-i18n="channelDingtalk"></option>
+          <option value="serverchan" data-i18n="channelServerchan"></option>
+          <option value="slack" data-i18n="channelSlack"></option>
+          <option value="discord" data-i18n="channelDiscord"></option>
+          <option value="feishu" data-i18n="channelFeishu"></option>
+          <option value="email" data-i18n="channelEmail"></option>
+          <option value="custom" data-i18n="channelCustom"></option>
+        </select>
+        <input id="alertWebhook" type="text" data-i18n-placeholder="alertWebhookPlaceholder" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; flex: 1;" />
+        <button type="button" onclick="testWebhook(this)" style="padding: 4px 10px; background: #6c757d; color: #fff; border: none; border-radius: 4px; cursor: pointer; white-space: nowrap;" data-i18n="testWebhook">测试</button>
+        <button id="saveSettingsBtn" onclick="saveSettings()" data-i18n="save" style="padding: 4px 16px; background: #475569; color: #fff; border: none; border-radius: 4px; cursor: pointer; white-space: nowrap;">保存</button>
+      </label>
+    </div>
+
+    <!-- 自定义模板区（仅 channel=custom 时显示） -->
+    <div id="customTemplateRow" style="display:none; margin-top: 6px; width: 100%;">
+      <span id="customTemplateHint" data-i18n="customTemplateHint" style="font-size: 12px; color: #666; display:block; margin-bottom:4px;"></span>
+      <textarea id="alertTemplate" rows="2" data-i18n-placeholder="customTemplatePlaceholder" style="width: 100%; padding: 6px; border: 1px solid #ccc; border-radius: 4px; font-family: monospace; box-sizing: border-box;"></textarea>
+    </div>
+
+    <!-- 邮件发件地址区（仅 channel=email 时显示） -->
+    <div id="emailFromRow" style="display:none; margin-top: 6px; width: 100%;">
+      <span id="emailFromHint" data-i18n="emailFromHint" style="font-size: 12px; color: #666; display:block; margin-bottom:4px;"></span>
+      <input id="alertEmailFrom" type="text" data-i18n-placeholder="emailFromPlaceholder" style="width: 100%; padding: 6px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;" />
+    </div>
+
+    <!-- 第三行：提示语 -->
+    <span id="settingsHint" data-i18n="settingsHint" style="font-size: 12px; color: #666; width: 100%;"></span>
   </div>
+
+  <!-- 多组织 Token 配置区 -->
+  <div style="margin-top: 16px; padding: 12px; background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 6px;">
+    <div style="margin-bottom: 8px; line-height: 1.6;">
+      <strong id="orgTokenTitleLabel" data-i18n="orgTokenTitle"></strong>
+      <span id="orgTokenHintLabel" data-i18n="orgTokenHint" style="font-size: 12px; color: #666; margin-left: 4px;"></span>
+    </div>
+    <div style="display: flex; align-items: flex-start; gap: 8px;">
+      <textarea id="orgTokenMap" rows="2" data-i18n-placeholder="orgTokenPlaceholder" style="flex: 1; padding: 6px; border: 1px solid #ccc; border-radius: 4px; font-family: monospace; box-sizing: border-box;"></textarea>
+      <button onclick="saveOrgTokenMap(this)" data-i18n="orgTokenSaveBtn" style="padding: 4px 12px; background: #475569; color: #fff; border: none; border-radius: 4px; cursor: pointer; white-space: nowrap;">保存绑定配置</button>
+    </div>
+  </div>
+
   <div style="margin-top: 24px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
     <div style="display: flex; align-items: center; gap: 8px;">
       <label for="repoFilter" id="filterRepoLabel" data-i18n="filterRepo" style="font-weight: 600; color: #24292e;"></label>
@@ -1003,19 +1279,16 @@ function adminPageHtml(dict) {
     </div>
     <div style="display:flex; align-items:center; gap:8px;">
       <h1 id="pageTitle" style="margin: 0; font-size: 22px;"></h1>
-      <div style="display:flex; gap:4px;" class="lang-switcher">
-        <button id="langZh" onclick="setLang('zh')" data-lang-btn="zh" style="padding:4px 10px;border:1px solid #ccc;border-radius:4px;cursor:pointer;"></button>
-        <button id="langEn" onclick="setLang('en')" data-lang-btn="en" style="padding:4px 10px;border:1px solid #ccc;border-radius:4px;cursor:pointer;"></button>
-      </div>
     </div>
   </div>
+  
   <div style="overflow-x: auto;">
     <table id="logTable">
       <thead><tr>
         <th class="col-time" data-i18n="tableTime"></th>
         <th class="col-repo" data-i18n="tableRepo"></th>
         <th class="col-branch" data-i18n="tableBranch"></th>
-        <th class="col-file" data-i18n="tableFileName"></th> <!-- 加上了 class="col-file" -->
+        <th class="col-file" data-i18n="tableFileName"></th>
         <th class="col-size" data-i18n="tableSize"></th>
         <th class="col-status" data-i18n="tableStatus"></th>
         <th class="col-msg" data-i18n="tableError"></th>
@@ -1053,24 +1326,19 @@ function adminPageHtml(dict) {
     function applyLang() {
       const lang = getLang();
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
-      // 统一处理所有静态文本：data-i18n 属性
       document.querySelectorAll('[data-i18n]').forEach(el => {
         const key = el.getAttribute('data-i18n');
-        // 跳过语言按钮（在下面统一处理高亮）
         if (key === 'zh' || key === 'en') return;
-        // pageTitle 特殊处理，加版本号
         if (key === 'pageTitle') {
           el.textContent = t(key) + ' v' + ${WORKER_VERSION};
           return;
         }
         el.textContent = t(key);
       });
-      // 统一处理 placeholder
       document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
         const key = el.getAttribute('data-i18n-placeholder');
         el.placeholder = t(key);
       });
-      // 统一处理语言按钮文字和高亮
       const langMap = { zh: '中文', en: 'EN' };
       document.querySelectorAll('[data-lang-btn]').forEach(btn => {
         const btnLang = btn.getAttribute('data-lang-btn');
@@ -1083,7 +1351,6 @@ function adminPageHtml(dict) {
           btn.style.color = '#333';
         }
       });
-      // 重新生成仓库下拉选项（翻译"全部仓库"）
       const select = document.getElementById('repoFilter');
       const currentVal = select.value;
       select.innerHTML = '';
@@ -1106,16 +1373,15 @@ function adminPageHtml(dict) {
         if (!l.repo_name) return null;
         return l.repo_name.split('/')[0];
       }).filter(Boolean))].sort();
-
       ownerSelect.innerHTML = '<option value="">' + t('allOwners') + '</option>';
       owners.forEach(owner => {
         const opt = document.createElement('option');
         opt.value = owner; opt.textContent = owner; ownerSelect.appendChild(opt);
       });
       if (owners.includes(currentOwnerVal)) ownerSelect.value = currentOwnerVal;
-
-      // 重新渲染表格（用当前最新语言）
+      if (typeof toggleCustomTemplate === 'function') toggleCustomTemplate();
       renderTable();
+
     }
     window.applyLang = applyLang;
 
@@ -1129,10 +1395,8 @@ function adminPageHtml(dict) {
 
     async function auditBackups() {
       if (!confirm(t('auditConfirm'))) return;
-      
       const btns = document.querySelectorAll('.refresh-btn');
       btns.forEach(b => b.disabled = true);
-      
       try {
         const res = await fetch('/api/backup/audit', { method: 'POST' });
         const result = await res.json();
@@ -1147,6 +1411,65 @@ function adminPageHtml(dict) {
         alert(t('auditFailed') + e.message); 
       } finally {
         btns.forEach(b => b.disabled = false);
+      }
+    }
+
+    function toggleCustomTemplate() {
+      const ch = document.getElementById('alertChannel').value;
+      const row = document.getElementById('customTemplateRow');
+      const emailRow = document.getElementById('emailFromRow');
+      const hintInput = document.getElementById('alertWebhook');
+      const hintMap = {
+        dingtalk: 'alertDingtalkHint',
+        serverchan: 'alertServerchanHint',
+        slack: 'alertSlackHint',
+        discord: 'alertDiscordHint',
+        feishu: 'alertFeishuHint',
+        email: 'alertEmailHint',
+        custom: 'alertCustomHint'
+      };
+      const placeholderMap = {
+        dingtalk: 'alertPlaceholderDingtalk',
+        serverchan: 'alertPlaceholderServerchan',
+        slack: 'alertPlaceholderSlack',
+        discord: 'alertPlaceholderDiscord',
+        feishu: 'alertPlaceholderFeishu',
+        email: 'alertPlaceholderEmail',
+        custom: 'alertPlaceholderCustom'
+      };
+      row.style.display = ch === 'custom' ? 'block' : 'none';
+      emailRow.style.display = ch === 'email' ? 'block' : 'none';
+      if (hintMap[ch]) hintInput.placeholder = t(hintMap[ch]);
+      else hintInput.placeholder = t(placeholderMap[ch] || 'alertWebhookPlaceholder');
+    }
+
+    async function testWebhook(btn) {
+      const channel = document.getElementById('alertChannel').value;
+      const target = document.getElementById('alertWebhook').value.trim();
+      const template = document.getElementById('alertTemplate').value;
+      const emailFrom = document.getElementById('alertEmailFrom').value.trim();
+      if (!target) return alert(t('inputValidWebhook'));
+      
+      const originalText = btn.textContent;
+      btn.disabled = true; btn.textContent = t('testing');
+      
+      try {
+        const res = await fetch('/api/settings/test-webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert_channel: channel, alert_webhook: target, alert_template: template, alert_email_from: emailFrom })
+        });
+        const result = await res.json();
+        if (result.success) {
+          alert(t('webhookTestSuccess', { url: target }));
+        } else {
+          const errMsg = result.errorCode ? t(result.errorCode, result.params || {}) : (result.message || t('unknownError'));
+          alert(t('webhookTestFailed') + "\\n" + errMsg);
+        }
+      } catch (e) {
+        alert(t('webhookTestFailed') + "\\n" + e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = originalText;
       }
     }
 
@@ -1189,7 +1512,6 @@ function adminPageHtml(dict) {
 
         const ownerSelect = document.getElementById('ownerFilter');
         const currentOwnerVal = ownerSelect.value;
-        // 提取唯一的 owner（repo_name 格式为 "owner/repo"）
         const owners = [...new Set(allLogs.map(l => {
           if (!l.repo_name) return null;
           return l.repo_name.split('/')[0];
@@ -1209,6 +1531,9 @@ function adminPageHtml(dict) {
       }
     }
 
+    // 数据库里当前已保存的绑定（用于保存前做差集提示）
+    let savedOrgTokenMap = {};
+
     async function loadSettings() {
       try {
         const res = await fetch('/api/settings');
@@ -1216,43 +1541,63 @@ function adminPageHtml(dict) {
         const data = await res.json();
         if (data.success) {
           if (data.settings.r2_max_gb) document.getElementById('r2MaxGb').value = data.settings.r2_max_gb;
+          if (data.settings.backup_retain_count !== undefined) document.getElementById('backupRetainCount').value = data.settings.backup_retain_count;
+          if (data.settings.backup_min_retain_count !== undefined) document.getElementById('minRetainCount').value = data.settings.backup_min_retain_count;
+          if (data.settings.backup_failed_retain_count !== undefined) document.getElementById('failedRetainCount').value = data.settings.backup_failed_retain_count;
+          if (data.settings.worm_lock_days !== undefined) document.getElementById('lockDays').value = data.settings.worm_lock_days;
+          if (data.settings.alert_webhook !== undefined) document.getElementById('alertWebhook').value = data.settings.alert_webhook;
+          if (data.settings.alert_channel !== undefined) {
+            document.getElementById('alertChannel').value = data.settings.alert_channel;
+          } else {
+            document.getElementById('alertChannel').value = 'dingtalk';
+          }
+          if (data.settings.alert_template !== undefined) {
+            document.getElementById('alertTemplate').value = data.settings.alert_template;
+          }
+          if (data.settings.alert_email_from !== undefined) {
+            document.getElementById('alertEmailFrom').value = data.settings.alert_email_from;
+          }
+          toggleCustomTemplate();
           
-          if (data.settings.backup_retain_count !== undefined) {
-            document.getElementById('backupRetainCount').value = data.settings.backup_retain_count;
-          }
-          if (data.settings.backup_min_retain_count !== undefined) {
-            document.getElementById('minRetainCount').value = data.settings.backup_min_retain_count;
-          }
-          if (data.settings.backup_failed_retain_count !== undefined) { // 👈 修复：原来可能是没有 !== undefined 校验，导致回填出错
-            document.getElementById('failedRetainCount').value = data.settings.backup_failed_retain_count;
-          }
-          if (data.settings.worm_lock_days !== undefined) {
-          document.getElementById('lockDays').value = data.settings.worm_lock_days;
-          }
-          if (data.settings.alert_webhook !== undefined) {
-            document.getElementById('alertWebhook').value = data.settings.alert_webhook;
+          if (data.settings.org_token_map) {
+            try {
+              const map = JSON.parse(data.settings.org_token_map);
+              const lines = Object.entries(map).map(([k, v]) => k + ' = ' + v).join('\\n');
+              document.getElementById('orgTokenMap').value = lines;
+              savedOrgTokenMap = map;
+            } catch (e) {
+              console.error("解析组织 Token 映射失败", e);
+            }
+          } else {
+            savedOrgTokenMap = {};
           }
         }
-      } catch(e) { console.error(t('loadSettingsFailed'), e); }
+      } catch(e) { 
+        console.error(t('loadSettingsFailed'), e); 
+      }
     }
 
     async function saveSettings() {
       const r2MaxGbVal = document.getElementById('r2MaxGb').value;
       const retainCountVal = document.getElementById('backupRetainCount').value;
       const failedRetainCountVal = document.getElementById('failedRetainCount').value;
-      const minRetainValStr = document.getElementById('minRetainCount').value; // 👈 读取 m
-      const newRetainCount = parseInt(retainCountVal, 10);
-      const newFailedRetainCount = parseInt(failedRetainCountVal, 10);
-      let newMinRetainCount = parseInt(minRetainValStr, 10); // 👈 解析 m
+      const minRetainValStr = document.getElementById('minRetainCount').value;
       const lockDaysVal = parseInt(document.getElementById('lockDays').value, 10) || 0;
       const alertWebhookVal = document.getElementById('alertWebhook').value.trim();
-
+      const alertChannelVal = document.getElementById('alertChannel').value;
+      const alertTemplateVal = document.getElementById('alertTemplate').value;
+      const alertEmailFromVal = document.getElementById('alertEmailFrom').value.trim();
+      
+      const newRetainCount = parseInt(retainCountVal, 10);
+      const newFailedRetainCount = parseInt(failedRetainCountVal, 10);
+      let newMinRetainCount = parseInt(minRetainValStr, 10); 
+      
       if (!r2MaxGbVal || parseFloat(r2MaxGbVal) < 1) return alert(t('inputValidR2'));
       if (!Number.isFinite(newRetainCount) || newRetainCount < 1) return alert(t('inputValidRetain'));
       if (!Number.isFinite(newFailedRetainCount) || newFailedRetainCount < 0) return alert(t('inputValidFailedRetain'));
       if (!Number.isFinite(newMinRetainCount) || newMinRetainCount < 1) newMinRetainCount = 1;
       if (newMinRetainCount > newRetainCount) newMinRetainCount = newRetainCount;
-      document.getElementById('minRetainCount').value = newMinRetainCount; // 将修正后的值回写页面
+      document.getElementById('minRetainCount').value = newMinRetainCount; 
       
       const btn = document.getElementById('saveSettingsBtn');
       const originalText = btn.textContent;
@@ -1284,7 +1629,7 @@ function adminPageHtml(dict) {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ 
               backup_retain_count: newRetainCount, 
-              backup_min_retain_count: newMinRetainCount, // 👈 补上 m
+              backup_min_retain_count: newMinRetainCount, 
               backup_failed_retain_count: newFailedRetainCount 
             })
           });
@@ -1299,15 +1644,17 @@ function adminPageHtml(dict) {
           body: JSON.stringify({ 
             r2_max_gb: parseFloat(r2MaxGbVal), 
             backup_retain_count: newRetainCount, 
-            backup_min_retain_count: newMinRetainCount, // 👈 确保传了 m
+            backup_min_retain_count: newMinRetainCount, 
             backup_failed_retain_count: newFailedRetainCount,
             worm_lock_days: lockDaysVal,
-            alert_webhook: alertWebhookVal
+            alert_channel: alertChannelVal,
+            alert_webhook: alertWebhookVal,
+            alert_template: alertTemplateVal,
+            alert_email_from: alertEmailFromVal
           })
         });
         const saveResult = await saveRes.json();
         if (saveResult.success) { 
-          // 👇 保存成功后，立刻请求一次空间检查
           await fetch('/api/settings/check-space', { method: 'POST' });
           alert(t('settingsSavedNoCleanup')); 
           loadLogs(); 
@@ -1315,6 +1662,89 @@ function adminPageHtml(dict) {
         else alert(t('saveFailed') + saveResult.message);
       } catch(e) { alert(t('operationFailed') + e.message); }
       finally { btn.disabled = false; btn.textContent = originalText; }
+    }
+
+    async function saveOrgTokenMap(btn) {
+      const text = document.getElementById('orgTokenMap').value.trim();
+      const map = {};
+      
+      if (text) {
+      const lines = text.split('\\n');
+        
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i].trim();
+          if (!line) continue;
+
+          const parts = line.split('=');
+          if (parts.length !== 2) {
+            alert(t('errInvalidOrgMapFormat', { line: i + 1, content: line.replace(/\\n/g, ' ') }));
+            return;
+          }
+
+          const org = parts[0].trim().toLowerCase();
+          const secretKey = parts[1].trim();
+
+          if (!org || !secretKey) {
+            alert(t('errEmptyOrgOrKey', { line: i + 1, content: line }));
+            return;
+          }
+
+          if (!/^[A-Z0-9_]+$/.test(secretKey)) {
+            alert(t('errInvalidSecretKeyName', { line: i + 1, secretKey }));
+            return;
+          }
+
+          map[org] = secretKey;
+        }
+      }
+  
+      // 保存前差集提示 + 清空确认
+      const removedOrgs = Object.keys(savedOrgTokenMap).filter(o => !(o in map));
+      if (removedOrgs.length > 0) {
+        const removedList = removedOrgs.map(o => o + ' = ' + savedOrgTokenMap[o]).join('\\n');
+        if (Object.keys(map).length === 0) {
+          if (!confirm(t('confirmClearAllBindings', { list: removedList }))) return;
+        } else {
+          if (!confirm(t('confirmRemoveBindings', { list: removedList }))) return;
+        }
+      }
+
+      const originalText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = t('checking');
+
+      try {
+        for (const secretKey of Object.values(map)) {
+          const checkRes = await fetch('/api/settings/check-secret', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ secretKey })
+          });
+          const checkData = await checkRes.json();
+          if (!checkData.success) {
+            alert(t('errSecretNotFoundSaveFailed', { secretKey }));
+            return;
+          }
+        }
+
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ org_token_map: JSON.stringify(map) })
+        });
+        const result = await res.json();
+        if (result.success) {
+          savedOrgTokenMap = map;
+          alert(t('orgTokenSaveSuccess'));
+        } else {
+          alert(t('saveFailed') + result.message);
+        }
+      } catch(e) { 
+        alert(t('requestFailed') + e.message); 
+      } finally {
+        btn.disabled = false; 
+        btn.textContent = originalText;
+      }
     }
 
     async function pollCleanupStatus(btn, originalText, r2MaxGb) {
@@ -1338,12 +1768,14 @@ function adminPageHtml(dict) {
                 backup_retain_count: parseInt(document.getElementById('backupRetainCount').value, 10),
                 backup_min_retain_count: parseInt(document.getElementById('minRetainCount').value, 10), 
                 backup_failed_retain_count: parseInt(document.getElementById('failedRetainCount').value, 10),
-                worm_lock_days: parseInt(document.getElementById('lockDays').value, 10)
+                worm_lock_days: parseInt(document.getElementById('lockDays').value, 10),
+                alert_channel: document.getElementById('alertChannel').value,
+                alert_webhook: document.getElementById('alertWebhook').value.trim(),
+                alert_template: document.getElementById('alertTemplate').value,
+                alert_email_from: document.getElementById('alertEmailFrom').value.trim()
               })
             });
-            // 👇 触发空间核算，自动解封
             await fetch('/api/settings/check-space', { method: 'POST' });
-            
             alert(t('settingsSaved') + data.message);
             btn.disabled = false; btn.textContent = originalText; loadLogs();
           } else if (data.status === 'error') {
@@ -1380,11 +1812,8 @@ function adminPageHtml(dict) {
           body: JSON.stringify({ repo, branch })
         });
         const result = await res.json();
-        
-        // 👇 如果后端返回提示已有最新备份，让用户决定是否强制覆盖
         if (result.success && result.needConfirm) {
           if (confirm(t('confirmForceBackup'))) {
-            // 用户选择继续，发送强制备份请求
             btn.textContent = t('backingUp') + '...';
             const forceRes = await fetch('/api/backup/trigger', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1398,12 +1827,10 @@ function adminPageHtml(dict) {
               btn.disabled = false; btn.textContent = t('startBackup');
             }
           } else {
-            // 用户选择跳过
             btn.disabled = false; btn.textContent = t('startBackup');
           }
           return;
         }
-
         if (result.success) {
           btn.textContent = t('backingUp') + ' (' + result.branch + ')...';
           pollManualStatus(btn);
@@ -1426,8 +1853,6 @@ function adminPageHtml(dict) {
           body: JSON.stringify({ repo, branch })
         });
         const result = await res.json();
-        
-        // 👇 重试时也弹窗询问
         if (result.success && result.needConfirm) {
           if (confirm(t('confirmForceBackup'))) {
             btn.textContent = t('retrying') + '...';
@@ -1447,7 +1872,6 @@ function adminPageHtml(dict) {
           }
           return;
         }
-
         if (result.success) {
           pollRetryStatus(btn);
         } else {
@@ -1573,11 +1997,22 @@ function adminPageHtml(dict) {
           setTimeout(() => pollSyncStatus(btn, originalText), 3000);
         } else if (data.status === 'done') {
           isPolling = false; btn.disabled = false; btn.textContent = originalText;
-          alert(t('fullBackupComplete', {success: data.successCount, failed: data.failedCount, skipped: data.skipped}));
+          let msg = t('fullBackupComplete', {success: data.successCount, failed: data.failedCount, skipped: data.skipped});
+          if (data.warning) msg += '\\n\\n' + t(data.warning);
+          alert(msg);
           loadLogs();
         } else if (data.status === 'error') {
           isPolling = false; btn.disabled = false; btn.textContent = originalText;
-          alert(t('fullBackupFailed') + data.message); 
+          let errMsg = data.message;
+          if (data.errorCode) {
+            if (data.params && data.params.msg) {
+              const translatedMsg = t(data.params.msg);
+              errMsg = t(data.errorCode, { msg: translatedMsg, success: data.params.success, failed: data.params.failed });
+            } else {
+              errMsg = t(data.errorCode, data.params || {});
+            }
+          }
+          alert(t('fullBackupFailed') + errMsg); 
           loadLogs();
         }
       } catch (e) { console.error(t('fullBackupTimeout'), e); setTimeout(() => pollSyncStatus(btn, originalText), 3000); }
@@ -1587,29 +2022,22 @@ function adminPageHtml(dict) {
       const tbody = document.querySelector('#logTable tbody');
       tbody.innerHTML = '';
       
-      // 👇 获取两个筛选条件
       const selectedRepo = document.getElementById('repoFilter').value;
       const selectedOwner = document.getElementById('ownerFilter').value;
 
-      // 过滤逻辑：同时满足作者和仓库条件
       const filteredLogs = allLogs.filter(log => {
-        if (!log.repo_name) return !selectedRepo && !selectedOwner; // 如果 repo_name 为空，只有两个筛选都没选时才显示
+        if (!log.repo_name) return !selectedRepo && !selectedOwner;
         const [owner] = log.repo_name.split('/');
         const matchRepo = !selectedRepo || log.repo_name === selectedRepo;
         const matchOwner = !selectedOwner || owner === selectedOwner;
         return matchRepo && matchOwner;
       });
 
-      // 👇 排序逻辑，失败记录永远置顶
+      // 失败记录永远置顶
       filteredLogs.sort((a, b) => {
         const isFailA = (a.status === 'error' || a.status === 'failed') ? 1 : 0;
         const isFailB = (b.status === 'error' || b.status === 'failed') ? 1 : 0;
-        
-        // 首先按状态排（失败的排前面）
-        if (isFailA !== isFailB) {
-          return isFailB - isFailA; 
-        }
-        // 如果状态相同，按时间倒序排（最新的排前面）
+        if (isFailA !== isFailB) return isFailB - isFailA; 
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
       });
 
@@ -1623,10 +2051,7 @@ function adminPageHtml(dict) {
         const tr = document.createElement('tr');
         const isSuccess = log.status === 'done' || log.status === 'success';
         let statusText = isSuccess ? t('success') : ((log.status === 'error' || log.status === 'failed') ? t('failed') : t('unknownStatus'));
-        const lang = getLang();
         const dateStr = log.created_at ? new Date(log.created_at).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : '-';
-
-        // 对数据库中存的消息进行翻译映射
         let displayError = log.error_msg || '-';
         if (log.error_msg === 'errBackupSuccessMsg' || log.error_msg === '备份成功') {
           displayError = t('errBackupSuccessMsg');
@@ -1689,7 +2114,6 @@ function adminPageHtml(dict) {
 }
 
 // ---------- API：日志 ----------
-
 async function handleGetLogs(request, env) {
   if (!isAuthed(request, env)) return new Response("Unauthorized", { status: 401 });
   try {
@@ -1707,7 +2131,10 @@ async function handleGetSettings(request, env) {
     if (!settings.backup_retain_count) settings.backup_retain_count = BACKUP_RETAIN_COUNT_DEFAULT.toString();
     if (settings.backup_min_retain_count === undefined) settings.backup_min_retain_count = BACKUP_MIN_RETAIN_COUNT_DEFAULT.toString();
     if (settings.backup_failed_retain_count === undefined) settings.backup_failed_retain_count = BACKUP_FAILED_RETAIN_COUNT_DEFAULT.toString();
+    if (settings.alert_channel === undefined) settings.alert_channel = "dingtalk";
     if (settings.alert_webhook === undefined) settings.alert_webhook = "";
+    if (settings.alert_template === undefined) settings.alert_template = "";
+    if (settings.alert_email_from === undefined) settings.alert_email_from = "";
     return Response.json({ success: true, settings });
   } catch (e) { return Response.json({ success: false, message: e.message }, { status: 500 }); }
 }
@@ -1737,13 +2164,42 @@ async function handleSaveSettings(request, env) {
       const failedRetainCount = parseInt(body.backup_failed_retain_count, 10);
       if (Number.isFinite(failedRetainCount) && failedRetainCount >= 0) await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('backup_failed_retain_count', ?)").bind(failedRetainCount.toString()).run();
     }
-    if (body.alert_webhook !== undefined) {
-      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_webhook', ?)").bind(body.alert_webhook).run();
-    }
     if (body.worm_lock_days !== undefined) {
       const lockDays = parseInt(body.worm_lock_days, 10);
       if (Number.isFinite(lockDays) && lockDays >= 0 && lockDays <= 30) await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('worm_lock_days', ?)").bind(lockDays.toString()).run();
     }    
+    if (body.alert_webhook !== undefined) {
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_webhook', ?)").bind(body.alert_webhook).run();
+    }
+    if (body.alert_channel !== undefined) {
+      const ch = body.alert_channel.toString();
+      const allowed = ['dingtalk','slack','discord','feishu','serverchan','custom'];
+      if (allowed.includes(ch)) {
+        await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_channel', ?)").bind(ch).run();
+      }
+    }
+    if (body.alert_email_from !== undefined) {
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_email_from', ?)").bind(body.alert_email_from.toString()).run();
+    }
+    if (body.alert_template !== undefined) {
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_template', ?)").bind(body.alert_template.toString()).run();
+    }
+    if (body.org_token_map !== undefined) {
+      try {
+        const map = JSON.parse(body.org_token_map);
+        for (const secretKey of Object.values(map)) {
+          if (!env[secretKey]) {
+            return Response.json({ 
+              success: false, 
+              errorCode: "errSecretNotFound", 
+              params: { secretKey } 
+            }, { status: 400 });
+          }
+        }
+      } catch (e) {}
+      
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('org_token_map', ?)").bind(body.org_token_map).run();
+    }
     return Response.json({ success: true, errorCode: "errSettingsSaved" });
   } catch (e) { return Response.json({ success: false, message: e.message }, { status: 500 }); }
 }

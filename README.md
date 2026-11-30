@@ -2,49 +2,25 @@
 
 [English](./README.en.md) | **简体中文**
 
-一套基于 Cloudflare Workers 的零服务器 GitHub 仓库自动备份方案。仓库 push 时由 GitHub Webhook 唤起 Worker 拉取 tarball 存入 R2，备份记录写入 D1；内置管理面板可查看日志、手动备份单个仓库或整个组织、下载与删除历史备份，备份与失败记录的保留数量也可在面板中调整，并带 R2 空间使用上限设置。
-
-## 架构
-
-- **GitHub Webhook**：仓库 push 时触发，HMAC-SHA256 签名校验
-- **Cloudflare Worker**：接收 Webhook、拉取 tarball、写 R2/D1、托管管理页
-- **R2**：存储 `.tar.gz` 备份文件
-- **D1**：`backups` 表存备份记录，`settings` 表存面板设置（`r2_max_gb`、`backup_paused`、`backup_retain_count`、`backup_failed_retain_count`）
-- **KV**：暂存单库备份（`manual_backup_result`）、全量备份（`sync_result`）与批量清理（`cleanup_result`）的进度和结果
+零服务器的 GitHub 仓库自动备份方案。仓库 push 时由 GitHub Webhook 自动触发，把代码快照存入 R2、备份记录写入 D1；自带中英文管理面板，可手动备份、全量备份组织、下载与删除备份，并提供灾备锁定、自动巡检与补备、故障通知等可靠性能力。
 
 ## 功能
 
-- ✅ 全自动备份：GitHub Webhook 触发自动备份（HMAC-SHA256 签名校验）
-- ✅ 内置管理面板：日志列表、按【仓库/作者/组织】筛选、下载、删除，面板支持中英文实时切换
-- ✅ 手动备份单库：提交前校验仓库是否存在，分支留空时自动识别仓库默认分支（main / master / develop 等）
-- ✅ 全量备份组织：对比 `pushed_at` 自动跳过无更新的仓库，单次处理数量可调，完成后弹窗汇总成功 / 失败 / 跳过数量
-- ✅ 批量清理旧备份：调低保留数量保存时，自动统计超量备份并弹窗确认，随后在后台批量删除，完成或失败均弹窗反馈
-- ✅ R2 空间熔断保护：占用超过设定上限时先自动清理冗余旧备份（每个仓库仅保留最新一条），仍不足则暂停全部备份功能
-- ✅ 资源占用小：纯 Cloudflare 免费额度内可运行（R2 10GB / D1 5GB / KV 写入 1000 次/天 / Worker 10 万请求/天）
-
-## 项目结构
-
-```text
-github-backup-worker/
-├── wrangler.toml         # Wrangler 配置（D1/R2/KV 绑定、自定义域名路由）
-├── init.sql              # D1 初始化脚本（backups 表、settings 表及索引）
-├── src/
-│   ├── index.js          # Worker 核心逻辑（路由、备份、管理面板、API）
-│   └── i18n.js           # 界面双语字典（中文 / English）
-├── .env.example          # 本地开发环境变量示例
-├── .gitignore
-├── LICENSE               # MIT
-├── RESOURCE-LIMITS.md    # 免费额度消耗测算与 WAF 加固建议（中文）
-├── RESOURCE-LIMITS.en.md # 同上（English）
-├── README.md             # 中文说明（本文件）
-└── README.en.md          # 英文说明
-```
+- **自动备份**：仓库 push 时由 GitHub Webhook 自动触发（HMAC-SHA256 签名校验）。
+- **管理面板**：中英文即时切换；日志按仓库、作者/组织筛选，支持下载、删除、重试。
+- **手动备份单库**：填写 `owner/repo` 即可，分支留空自动识别默认分支；已有最新备份时会提示是否强制重备。
+- **全量备份组织**：自动跳过已备份最新代码的仓库，单次处理数量可调，完成后汇总成功 / 失败 / 跳过数量。
+- **多 Token 绑定**：可为不同账号 / 组织绑定各自的 Token，适配跨账号、跨组织备份。
+- **灾备锁定（WORM）**：备份可设置锁定天数（0–30），锁定期内禁止删除，自动清理也会跳过。
+- **自动巡检与补备**：一键扫描全部备份记录，发现 R2 文件丢失会自动重试备份，并清理无效记录。
+- **故障通知**：备份失败时推送到内置的钉钉 / Server酱 / Slack / Discord / 飞书 / 电子邮箱渠道；选「自定义」可对接任意 Webhook（包括自建转发 Worker、n8n 等），支持一键测试。
+- **空间熔断保护**：R2 占用超过上限时先自动清理冗余旧备份，仍不足则暂停备份并在页面告警。
 
 ## 前置条件
 
-- Cloudflare 账号（免费版即可）
+- Cloudflare 账号（免费额度即可；如需更大存储或更长执行时间，可升级付费计划）
 - Node.js 18+
-- GitHub Personal Access Token（**classic** 类型，勾选 `repo` scope；若仅备份公开仓库，勾 `public_repo` 也可）
+- （可选）GitHub Fine-grained Token：**仅在需要备份私有仓库、或避免单小时 API 限流时才需要配置**。只备份公开仓库无需 Token。
 
 ## 部署步骤
 
@@ -69,66 +45,50 @@ npx wrangler d1 create github-backup-db
 npx wrangler kv namespace create bakgit-status-kv
 ```
 
-- `d1 create` 会输出 `database_id`，填入 `wrangler.toml`。
-- `kv namespace create` 会输出 KV 的 `id`，填入 `wrangler.toml`。
+- `d1 create` 会输出 `database_id`，下一步填入 `wrangler.toml`。
+- `kv namespace create` 会输出 KV 的 `id`，下一步填入 `wrangler.toml`。
+
+> 如果你使用非默认名称创建资源，请以命令实际输出的名称与 ID 为准，下一步要逐项对应。
 
 ### 4. 修改配置文件（⚠️ 最重要的一步）
 
-在终端中创建了 R2 桶、D1 数据库和 KV 命名空间后，你必须修改 `wrangler.toml` 文件，将资源绑定到你自己的 Cloudflare 账号下。如果不修改，后续部署一定会失败。
-
-使用文本编辑器打开根目录下的 `wrangler.toml`，你需要修改以下四个地方：
-
-**① 修改 D1 数据库 ID**
-
-找到 `[[d1_databases]]` 这一段：
+打开根目录的 `wrangler.toml`，把标注「替换」的值改成你自己账号下的资源。完整模板如下：
 
 ```toml
-[[d1_databases]]
-binding = "DB"
-database_name = "github-backup-db"
-database_id = "66666f4a-d0f9-486d-8541-137199dd8468"   # 替换为你自己的 ID
-```
+name = "github-backup-worker"
+main = "src/index.js"
+compatibility_date = "2024-01-01"
 
-👉 怎么找自己的 ID？执行 `npx wrangler d1 list`，找到你刚创建的 `github-backup-db`，复制对应的 UUID 替换掉双引号里的内容。
-
-**② 修改 R2 存储桶名称**
-
-找到 `[[r2_buckets]]` 这一段：
-
-```toml
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "github-backup-bucket"   # 替换为你自己的桶名
-```
-
-👉 怎么找桶名？执行 `npx wrangler r2 bucket list`，找到你创建的桶名并替换（如果你完全照抄了上面的创建命令，这里就是 `github-backup-bucket`，不用改）。
-
-**③ 修改自定义域名路由（或注释掉）**
-
-找到 `routes` 这一段：
-
-```toml
+# 自定义域名路由；若未绑定自定义域名，用 # 注释掉这三行
 routes = [
   { pattern = "fkgit.ai99cn.com/*", zone_name = "ai99cn.com" }
 ]
-```
 
-👉 注意：
+# 绑定 D1 数据库
+[[d1_databases]]
+binding = "DB"
+database_name = "github-backup-db"
+database_id = "66666f4a-d0f9-486d-8541-137199dd8468"   # 替换为你的 D1 Database ID
 
-- 这里“ai99cn.com”是作者自用域名，如果你在 Cloudflare 有自己的域名，请将其修改为你自己的「子域名」和「主域名」。
-- 如果你没有自己的域名，必须在 `routes = [`、`{ pattern...}`、`]` 这三行前面加上 `#` 号注释掉。否则部署时会报错"找不到该域名"。
+# 绑定 R2 存储桶
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "github-backup-bucket"   # 替换为你的 R2 Bucket Name
 
-**④ 修改 KV 命名空间 ID**
-
-找到 `[[kv_namespaces]]` 这一段（如果没有则手动添加）：
-
-```toml
+# 绑定 KV 命名空间
 [[kv_namespaces]]
 binding = "KV"
-id = "7109ce428e324caa821c8bd2722a236b" # 替换为你刚才创建的 KV ID
+id = "7109ce428e324caa821c8bd2722a236b"   # 替换为你的 KV 命名空间 ID
 ```
 
-👉 注意：binding 必须写为 `"KV"`，不要修改，否则代码里 `env.KV` 会报错。
+逐项说明（三个绑定名 `DB`、`BUCKET`、`KV` 都必须保持原样，改了代码会取不到）：
+
+- **`database_id`**：执行 `npx wrangler d1 list`，复制 `github-backup-db` 的 UUID 填入。
+- **`bucket_name`**：执行 `npx wrangler r2 bucket list`，填入你创建的桶名。
+- **`id`（KV）**：填入 `kv namespace create` 输出的 ID。
+- **`routes`**：`ai99cn.com` 是作者自用域名，改成你自己的「子域名 + 主域名」；没有自定义域名就给这三行都加 `#` 注释掉，否则部署会报「找不到该域名」。
+
+> Secret 与各组织的 Token 都在第 6 步配置，本文件不需要 `[vars]`。
 
 ### 5. 初始化 D1 表结构
 
@@ -136,42 +96,18 @@ id = "7109ce428e324caa821c8bd2722a236b" # 替换为你刚才创建的 KV ID
 npx wrangler d1 execute github-backup-db --remote --file=./init.sql
 ```
 
-`init.sql` 建两张表：
+`init.sql` 会创建两张表并建立索引：
 
-- `backups`：备份记录（`repo_name`、`branch`、`file_name`、`file_size`、`status`、`error_msg`、`created_at`）及其索引
-- `settings`：面板设置（`r2_max_gb`、`backup_paused`、`backup_retain_count`、`backup_failed_retain_count`）
+- `backups`：备份记录（`repo_name`、`branch`、`file_name`、`file_size`、`status`、`error_msg`、`created_at`）。
+- `settings`：面板设置（键值存储，新增键无需改表结构）。
 
 ### 6. 设置 Secret
 
-本项目需要三个 Secret：`GITHUB_TOKEN`、`WEBHOOK_SECRET`、`ADMIN_PASSWORD`。三个值都通过 `wrangler secret put` 逐条写入，执行后终端会提示 `Enter a secret value:`，粘贴内容后回车即可（输入过程不回显）。重复执行同名命令会直接覆盖旧值。
+本项目**只需两个必填 Secret**：`WEBHOOK_SECRET` 和 `ADMIN_PASSWORD`。均通过 `wrangler secret put` 逐条写入，执行后终端提示 `Enter a secret value:`，粘贴内容回车即可（输入过程不回显）；重复执行同名命令会覆盖旧值。
 
-#### 6.1 生成一个 GitHub PAT（classic）
+#### 6.1 设置 WEBHOOK_SECRET（必填）
 
-`GITHUB_TOKEN` 是让 Worker 能够顺利拉取代码的关键凭证，主要有两个作用：
-1. **突破 API 限流**：未认证的请求每小时只能调用 60 次，认证后可达 5000 次/小时。如果不配 Token，进行“组织全量备份”时会极易触发限流导致大批量失败。
-2. **读取私有仓库**：虽然备份公开仓库时无需 Token 也能拉取，但如果你想备份**自己的私有仓库**，或者你作为协作者有权限访问的他人私有仓库，必须通过 Token 提供授权。
-
-GitHub 有两类 Token：Fine-grained 与 classic。本项目**不使用 Fine-grained Token**——它一次只能授权一个 resource owner（你本人或某一个组织）名下的仓库，跨组织或批量备份时需要逐个生成、容易漏掉仓库，批量备份容易出现遗漏；因此统一使用 **Personal access tokens (classic)**，一份 `repo` scope 即可覆盖账号下可访问的全部仓库。
-
-生成步骤：
-
-1. 登录 GitHub，点击右上角头像 → **Settings**。
-2. 左侧栏拉到底部，点击 **Developer settings**。
-3. 选择 **Personal access tokens** → **Tokens (classic)** → 点击 **Generate new token (classic)**。
-4. 填写 **Note**（名称自定义，如 `github-backup-worker`），并设置 **Expiration**（建议 90 天；下拉里也能选 No expiration，但不推荐）。
-5. **Select scopes**：勾选 **repo**（本项目只需读取仓库内容，classic 没有更细的只读选项，勾 `repo` 即可；若仅备份公开仓库，勾 `public_repo` 也够用）。
-6. 点击底部的 **Generate token**，页面会显示一串以 `ghp_` 开头的 Token，**该 Token 只显示一次，请立即复制保存**。
-7. 如果该 Token 需要访问启用了 SAML SSO 的组织，生成后还要在 Token 列表里点击 **Configure SSO** → **Authorize** 完成授权，否则访问该组织的私有仓库会返回 404。
-
-拿到 Token 后写入 Secret：
-
-```bash
-npx wrangler secret put GITHUB_TOKEN      # 粘贴上一步生成的 ghp_xxx
-```
-
-#### 6.2 生成随机串作为 WEBHOOK_SECRET
-
-`WEBHOOK_SECRET` 用于校验 GitHub Webhook 的 HMAC-SHA256 签名，需要一串足够随机的字符串。可用下面的命令生成（任选其一，在本地终端执行）：
+`WEBHOOK_SECRET` 用于校验 GitHub Webhook 的 HMAC-SHA256 签名，需要一串足够随机的字符串：
 
 ```bash
 # 方式一：openssl（macOS/Linux 自带）
@@ -181,19 +117,54 @@ openssl rand -hex 32
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-复制命令输出的随机串，写入 Secret：
+复制输出，写入 Secret（务必与第 8 步 Webhook 配置中的 Secret 一致）：
 
 ```bash
-npx wrangler secret put WEBHOOK_SECRET    # 粘贴上一步生成的随机串，务必与第 8 步「配置 GitHub Webhook」中的 Secret 保持一致
+npx wrangler secret put WEBHOOK_SECRET
 ```
 
-#### 6.3 设置管理面板密码 ADMIN_PASSWORD
+#### 6.2 设置 ADMIN_PASSWORD（必填）
 
-`ADMIN_PASSWORD` 是管理面板的登录密码，可自定义为任意你方便记忆又不易被猜到的字符串（建议包含大小写字母、数字，长度 12 位以上）。
+`ADMIN_PASSWORD` 是管理面板登录密码，自定义为任意不易猜到的字符串（建议含大小写字母、数字，长度 12 位以上）。
 
 ```bash
-npx wrangler secret put ADMIN_PASSWORD    # 自定义你的管理面板密码，自行记住用于登录
+npx wrangler secret put ADMIN_PASSWORD
 ```
+
+#### 6.3（可选）为要备份的账号 / 组织绑定 Token
+
+只备份公开仓库可跳过本节，Worker 会以游客身份拉取代码。需要备份**私有仓库**或使用**「全量备份组织」**时，才需要为对应的账号 / 组织绑定 Token。
+
+**第一步：生成 Fine-grained Token**
+
+1. 登录 GitHub，右上角头像 → **Settings** → 左侧栏底部 **Developer settings** → **Personal access tokens** → **Fine-grained tokens** → **Generate new token**。
+2. 填写 **Token name**（如 `github-backup-worker`），设置 **Expiration**（建议 90 天）。
+3. **Resource owner**：选择要备份的账号或组织。**一个 Token 只能绑定一个 owner**，要备份多个账号 / 组织就分别生成多个 Token。
+4. **Repository access**：选 **All repositories**，或 **Only select repositories** 只授权要备份的仓库。
+5. **Permissions** → **Repository permissions**：把 **Contents** 设为 **Read-only**（读取代码所必需）；**Metadata** 会随之一并授予，无需手动勾选（列出组织仓库也依赖它）。
+6. 点击底部 **Generate token**，页面显示一串以 `github_pat_` 开头的 Token，**只显示一次，请立即复制保存**。
+7. 若 **Resource owner** 选的是组织、且该组织要求审批 Fine-grained Token，Token 会先处于待批准状态，需组织管理员批准后才能访问该组织的私有仓库。
+
+**第二步：写入 Secret**
+
+用任意名字把 Token 写进 Secret（命名只能含大写字母、数字、下划线）：
+
+```bash
+npx wrangler secret put GITHUB_TOKEN_YCSCG     # 粘贴上一步生成的 github_pat_xxx
+```
+
+**第三步：在管理面板绑定**
+
+打开管理面板的「GitHub Token 绑定配置」，一行一条填写「账号 / 组织名 = Secret 键名」，点「保存绑定配置」生效：
+
+```text
+ycscg-org = GITHUB_TOKEN_YCSCG
+other-org = GITHUB_TOKEN_ACME
+```
+
+- 绑定关系保存在 D1 中，**不写进 `wrangler.toml`**；保存时会校验对应的 Secret 确实存在。
+- 未绑定的账号 / 组织以游客身份访问，只能备份公开仓库。
+- 注意：**「全量备份组织」要求该组织已绑定 Token**，未绑定会被拒绝，以避免误输组织名导致大量无效备份。
 
 ### 7. 部署
 
@@ -201,13 +172,11 @@ npx wrangler secret put ADMIN_PASSWORD    # 自定义你的管理面板密码，
 npx wrangler deploy
 ```
 
-（如果你之前执行过 `npm install`，也可以简写为 `npm run deploy`）
-
-部署后得到 `https://github-backup-worker.<你的子域>.workers.dev`。如需绑定自定义域名，在 Cloudflare 控制台为 Worker 绑定 Custom Domain，并修改 `wrangler.toml` 的 `routes` 为你的域名后重新 `deploy`。
+部署后得到 `https://github-backup-worker.<你的子域>.workers.dev`。如需绑定自定义域名，在 Cloudflare 控制台为 Worker 绑定 Custom Domain，并把 `wrangler.toml` 的 `routes` 改成你的域名后重新 `deploy`。
 
 ### 8. 配置 GitHub Webhook
 
-你有两种方式配置 Webhook 触发备份：
+有两种方式：
 
 **方式 A：仓库级配置（适合少量仓库）**
 
@@ -220,72 +189,72 @@ npx wrangler deploy
 
 **方式 B：组织级配置（推荐，适合多仓库批量备份）**
 
-如果你有多个仓库需要备份，强烈建议将它们转移到一个 GitHub Organization（组织）下，然后配置组织级 Webhook：
+多个仓库建议集中到一个 GitHub Organization 下，然后配置组织级 Webhook：
 
-1. 进入你的 GitHub Organization 页面 → Settings → Webhooks → Add webhook。
+1. 进入 Organization 页面 → Settings → Webhooks → Add webhook。
 2. 填写相同的 Payload URL、Content type 和 Secret。
 3. 触发事件选择 Just the push event 并保存。
 
-配置完成后，该组织下的所有仓库（包括未来新建的）在 push 时都会自动触发备份，无需再逐个仓库设置。
+配置完成后，该组织下所有仓库（含将来新建的）在 push 时都会自动触发备份，无需逐个设置。
 
 ## 使用管理面板
 
-访问 Worker 根路径，输入 `ADMIN_PASSWORD` 登录进入管理面板。
+访问 Worker 根路径，输入 `ADMIN_PASSWORD` 登录即可。右上角可切换中英文。
 
-**手动备份单库**
+- **手动备份单库**：填 `owner/repo`，分支可留空；提交后按钮显示实际使用的分支，完成时弹窗提示结果并自动刷新日志。
+- **自动巡检与补备**：点击「自动巡检与补备」，扫描全部记录；发现 R2 文件丢失时自动重试备份，无法补备的无效记录会被清理，结束后汇总数量。
+- **全量备份组织**：填组织名并设置「单次最多备份」数量（默认 10，范围 1–100），系统只补齐有更新的仓库，完成后汇总结果；该组织需已在绑定配置中配置 Token。
+- **系统设置**：
+  - 「R2 最大可用空间」：可用于备份的空间上限（GB），默认 8。多个 Worker 共用同一 R2 桶时，请扣除其他项目占用。
+  - 「每个仓库/分支最多保留备份」：每个（仓库、分支）保留的成功备份条数，默认 5。调低并保存时，会先弹窗提示将删除的数量，确认后后台批量删除（同时删 R2 文件与 D1 记录）。
+  - 「空间不足时最少保留备份」：空间不足触发自动清理时，每个（仓库、分支）至少保留的份数，默认等于「最多保留」值。等于上限时不会自动删除任何备份（宁可熔断），调小后才允许删到该数量。
+  - 「失败记录最多保留」：每个（仓库、分支）保留的失败记录条数，默认 10，范围 0–100；设为 0 会清空全部历史失败记录。
+  - 「灾备锁定天数」：备份文件锁定天数，0 表示不锁，最大 30。锁定期内的备份无法删除，也不会被自动清理。
+  - 「故障通知」：备份失败时的通知渠道，下拉选择后填写目标并点「测试」验证，留空则不通知。支持的渠道：
+    - **钉钉**：目标填机器人的 `access_token`（地址 `access_token=` 后面的部分）。
+    - **Server酱 / PushPlus**：目标填 SendKey。
+    - **Slack / Discord / 飞书**：目标填完整 Webhook URL。
+    - **电子邮箱**：需要你自己的域名已托管在 Cloudflare、开启 Email Routing，并在 `wrangler.toml` 里添加 `send_email` 绑定（见下方）；发件地址为该域名下的地址（如 `alert@yourdomain.com`），收件地址只能填已在 Cloudflare 账号中**验证通过的目标邮箱**（免费计划限制），多个用逗号分隔。
+    - **自定义**：填完整 URL 与 Content-Type，body 模板支持 `{{message}}`、`{{title}}` 占位符；可用于对接自建转发 Worker、n8n / Make / Zapier、其它邮件服务 API 等。
+- **日志列表**：失败记录置顶显示；成功记录可「下载」或「删除」，失败记录可「重试」或「删除」。
 
-1. 填写 `owner/repo`，分支可留空；留空时自动识别该仓库的默认分支
-2. 点击「开始备份」后，会先校验仓库是否存在，拼写错误或分支不存在会立即弹窗提示
-3. 提交成功后按钮显示实际使用的分支，后台完成时弹窗提示结果并自动刷新下面的日志列表
+## Secret 一览
 
-**全量备份组织**
-
-1. 填写组织名，设置「单次最多备份」数量（默认 10，范围 1–100）
-2. 系统自动跳过最近备份时间晚于仓库 `pushed_at` 的仓库，只补齐有更新的
-3. 完成后弹窗汇总本次成功、失败、跳过数量
-
-**系统设置**
-
-- 「R2 最大可用空间」：设定可用于备份的空间上限（GB），默认 8。若多个 Worker 共用同一个 R2 桶，请扣除其他项目占用的空间
-- 「每个仓库/分支最多保留备份」：设定每个（仓库、分支）保留的成功备份条数，默认 5，范围 1–100。调低数值保存时，会先统计并弹窗提示将要删除的旧备份数量，确认后由后台批量删除超量备份（同时删除 R2 文件与 D1 记录），完成或中途失败都会弹窗反馈结果
-- 「失败记录最多保留」：设定每个（仓库、分支）保留的失败记录条数，默认 10，范围 0–10000。调低数值同样会先弹窗确认、再由后台批量删除超量失败记录（失败记录没有 R2 文件，只删 D1 记录）；设为 0 保存后会清空全部历史失败记录，相当于一键清理失败日志
--    空间不足触发熔断时，页面顶部出现红色横幅，清理旧备份腾出空间后点击「恢复备份」即可解除
-
-**日志列表**
-
-- 支持按【仓库名称和作者/组织】下拉筛选，避免看错
-- 成功记录可「下载」（`.tar.gz`）或「删除」；删除会同时清除 R2 文件与 D1 记录，失败记录也支持手动清理
-
-**界面语言**
-
-- 登录页与管理页右上角均有「中文 / EN」切换按钮，点击即时切换整个界面；首次访问默认为中文
-- 语言选择保存在浏览器本地（`localStorage` 键 `backup_manager_lang`），下次打开自动沿用
-
-## 环境变量
-
-本项目需三个 Secret，均通过 `wrangler secret put` 设置（见上方第 6 步），无需在 `wrangler.toml` 中配置任何 Var。
-
-| 名称 | 类型 | 说明 |
+| 名称 | 必填 | 说明 |
 |---|---|---|
-| `GITHUB_TOKEN` | Secret | GitHub PAT，拉取 tarball 用 |
-| `WEBHOOK_SECRET` | Secret | Webhook HMAC 校验密钥 |
-| `ADMIN_PASSWORD` | Secret | 管理面板密码 |
+| `WEBHOOK_SECRET` | 是 | Webhook HMAC 签名校验密钥 |
+| `ADMIN_PASSWORD` | 是 | 管理面板登录密码 |
+| 自定义名称（如 `GITHUB_TOKEN_YCSCG`） | 否 | 为指定账号 / 组织绑定的专用 Token，需在面板「绑定配置」中引用 |
 
-## 本地开发
+- 组织与 Token 的绑定关系保存在管理面板（D1 的 `settings` 表），不写在 `wrangler.toml` 中。
 
-```bash
-cp .env.example .dev.vars   # 填入真实值
-npx wrangler dev
-```
+### 启用邮箱通知（可选）
 
-`.dev.vars` 已被 `.gitignore` 忽略。
+若选择「电子邮箱」渠道，需额外做两步配置（仅用钉钉/Slack/Server酱等 Webhook 渠道可跳过）：
+
+1. **在 `wrangler.toml` 中添加发信绑定**：
+
+   ```toml
+   [[send_email]]
+   name = "EMAIL"
+   ```
+
+2. **在 Cloudflare 后台启用 Email 服务**：
+
+   - 进入你的域名（如 `yourdomain.com`）→ **Email** → **Email Routing**，按提示启用，SPF / DKIM 记录会由 Cloudflare 自动写入 DNS。
+   - 进入 **Email Workers** → **Email Service**，把该域名添加为发件域名，保存后**必须重新部署一次 Worker**（`npx wrangler deploy`），绑定才会真正生效。
+   - 在 **Destination addresses** 中添加你要收信的收件邮箱（QQ、163、Gmail 均可），Cloudflare 会发一封验证邮件，点邮件里的链接完成验证。验证过的地址在同一账号下所有 Worker 中均可使用，共最多 200 个，一次验证长期有效。
+
+3. **面板配置**：在管理面板通知设置中选「电子邮箱」，发件地址填该域名下的任意地址（如 `alert@yourdomain.com`，无需在 Cloudflare 额外创建此邮箱），收件地址填你已验证的目标邮箱，多个用逗号分隔。
+
+**免费计划限制**：Workers Free 只能发往账号内已验证的目标地址，免费且不计配额；要发给任意未验证地址需升级 Workers Paid。
 
 ## 已知限制
 
-- 只处理 `refs/heads/*` 的 push 事件，不处理 tag、分支删除等
-- 无定时全量备份（仅 Webhook 触发；如需定时，需自行实现 `scheduled` 处理器）
-- Worker 单次请求有 CPU 时长上限，超大仓库可能超时
-- 备份是 GitHub 提供的 tarball 快照，非完整 Git 仓库（无 `.git` 历史）
+- 只处理 `refs/heads/*` 的 push 事件，不处理 tag、分支删除等；只有被推送过的分支才会产生备份。
+- 无定时全量备份（仅 Webhook 触发；如需定时，需自行实现 `scheduled` 处理器）。
+- Worker 单次请求有 CPU 时长上限，超大仓库可能超时。
+- 备份是 GitHub 提供的 tarball 快照，非完整 Git 仓库（无 `.git` 历史，也没有 tag）。
 
 ## 免费额度与安全加固
 

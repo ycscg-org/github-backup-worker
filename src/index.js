@@ -5,6 +5,9 @@ var BACKUP_RETAIN_COUNT_DEFAULT = 5;
 var BACKUP_MIN_RETAIN_COUNT_DEFAULT = 5;
 var BACKUP_FAILED_RETAIN_COUNT_DEFAULT = 10; 
 
+// 支持的通知渠道（保存时据此校验，新增渠道只需在此追加）
+var ALERT_CHANNELS = ['dingtalk','slack','discord','feishu','serverchan','email','custom'];
+
 // ---------- 工具 ----------
 // 按用户显式选择的通知渠道构造请求；不再隐式按域名猜平台
 // channel: dingtalk | slack | discord | feishu | serverchan | email | custom
@@ -87,6 +90,21 @@ async function sendAlertNotification(env, channel, target, customTemplate, email
   const { url, contentType, payload } = buildAlertPayload(channel, target, customTemplate, message, title);
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': contentType }, body: payload });
   return { ok: res.ok, status: res.status, text: res.statusText };
+}
+
+// 从数据库读取已保存的告警配置。测试发送与真实告警共用此函数，
+// 保证两者使用同一份"已保存设置"，不受前端表单临时状态影响。
+async function getAlertConfig(env) {
+  const chRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_channel'").first();
+  const tgtRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_webhook'").first();
+  const tplRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_template'").first();
+  const fromRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_from'").first();
+  return {
+    channel: (chRow && chRow.value) ? chRow.value : 'dingtalk',
+    target: (tgtRow && tgtRow.value) ? tgtRow.value.trim() : '',
+    template: (tplRow && tplRow.value) ? tplRow.value : '',
+    emailFrom: (fromRow && fromRow.value) ? fromRow.value.trim() : ''
+  };
 }
 
 async function getGithubToken(env, owner) {
@@ -306,11 +324,8 @@ async function hmacSha256Hex(secret, data) {
 async function handleTestWebhook(request, env) {
   if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
-    const body = await parseJson(request);
-    const alertChannel = (body.alert_channel || "dingtalk").trim();
-    const alertTarget = (body.alert_webhook || "").trim();
-    const alertTemplate = (body.alert_template || "").trim();
-    const alertEmailFrom = (body.alert_email_from || "").trim();
+    // 测试与真实告警使用同一份"已保存"设置：统一从数据库读取，不依赖前端表单状态
+    const { channel: alertChannel, target: alertTarget, template: alertTemplate, emailFrom: alertEmailFrom } = await getAlertConfig(env);
     
     if (!alertTarget) {
       return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
@@ -921,18 +936,17 @@ async function performBackup(env, owner, repoName, branch, cloneUrl, tokenOverri
     
     // 发送失败通知（按用户显式选择的渠道）
     try {
-      const chRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_channel'").first();
-      const tgtRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_webhook'").first();
-      const tplRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_template'").first();
-      const fromRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_from'").first();
-      const channel = (chRow && chRow.value) ? chRow.value : 'dingtalk';
-      const target = (tgtRow && tgtRow.value) ? tgtRow.value.trim() : '';
-      const tpl = (tplRow && tplRow.value) ? tplRow.value : '';
-      const emailFrom = (fromRow && fromRow.value) ? fromRow.value.trim() : '';
-      if (target) {
+      const { channel, target, template: tpl, emailFrom } = await getAlertConfig(env);
+      // 邮件渠道额外要求发件地址，其他渠道要求目标（webhook URL 或 token）非空
+      const canSend = (channel === 'email')
+        ? (target.includes('@') && emailFrom && emailFrom.includes('@'))
+        : !!target;
+      if (canSend) {
         const msg = `🚨 [GitHub 灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`;
         const title = "🚨 GitHub灾备告警";
         await sendAlertNotification(env, channel, target, tpl, emailFrom, msg, title);
+      } else {
+        console.warn("[alert skipped] incomplete notification config, channel=" + channel + " hasTarget=" + !!target + " hasEmailFrom=" + !!emailFrom);
       }
     } catch (alertError) {
       console.error("发送告警失败，不影响备份主流程:", alertError);
@@ -1449,19 +1463,33 @@ function adminPageHtml(dict) {
       const template = document.getElementById('alertTemplate').value;
       const emailFrom = document.getElementById('alertEmailFrom').value.trim();
       if (!target) return alert(t('inputValidWebhook'));
+      if (channel === 'email' && !emailFrom) return alert(t('errMissingEmailFrom'));
       
       const originalText = btn.textContent;
-      btn.disabled = true; btn.textContent = t('testing');
+      btn.disabled = true; btn.textContent = t('sending') || '发送中...';
       
       try {
-        const res = await fetch('/api/settings/test-webhook', {
+        // 先保存面板上的通知配置，使测试与真实告警使用同一份"已保存设置"
+        const saveRes = await fetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ alert_channel: channel, alert_webhook: target, alert_template: template, alert_email_from: emailFrom })
         });
+        const saveData = await saveRes.json();
+        if (!saveData.success) {
+          const saveErr = saveData.errorCode ? t(saveData.errorCode, saveData.params || {}) : (saveData.message || t('unknownError'));
+          alert(t('webhookTestFailed') + "\\n" + saveErr);
+          return;
+        }
+        // 再触发测试：后端从数据库读取已保存配置发送，不依赖前端表单
+        const res = await fetch('/api/settings/test-webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
         const result = await res.json();
         if (result.success) {
-          alert(t('webhookTestSuccess', { url: target }));
+          alert(t('webhookTestSuccess', { url: channel === 'email' ? target : target }));
         } else {
           const errMsg = result.errorCode ? t(result.errorCode, result.params || {}) : (result.message || t('unknownError'));
           alert(t('webhookTestFailed') + "\\n" + errMsg);
@@ -2173,7 +2201,7 @@ async function handleSaveSettings(request, env) {
     }
     if (body.alert_channel !== undefined) {
       const ch = body.alert_channel.toString();
-      const allowed = ['dingtalk','slack','discord','feishu','serverchan','custom'];
+      const allowed = ALERT_CHANNELS;
       if (allowed.includes(ch)) {
         await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_channel', ?)").bind(ch).run();
       }

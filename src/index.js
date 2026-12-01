@@ -1,5 +1,29 @@
 // GitHub Backup Worker v2.24 i18n版
-import { dict } from './i18n.js'; 
+import { dict } from './i18n.js';
+
+/**
+ * 后端翻译错误码为可读中文文本（告警通知使用）
+ * 格式：errKey 或 errKey|param1|param2
+ */
+function translateError(raw) {
+  if (!raw || typeof raw !== 'string') return String(raw);
+  // 非错误码前缀的原始消息（如 Validation failed: xxx），原样返回
+  if (!raw.startsWith('err')) return raw;
+  const parts = raw.split('|');
+  const key = parts[0];
+  const params = parts.slice(1);
+  const template = (dict.zh && dict.zh[key + 'Msg']) || (dict.zh && dict.zh[key]);
+  if (!template) return raw;
+  let text = template;
+  // 按占位符位置替换：第一个参数替换 {repo} 或 {branch} 等
+  const placeholders = ['repo', 'branch', 'org', 'status', 'msg', 'count', 'total', 'details', 'secretKey', 'line', 'content'];
+  params.forEach((val, i) => {
+    if (i < placeholders.length) {
+      text = text.replace(new RegExp(`\\{${placeholders[i]}\\}`, 'g'), val);
+    }
+  });
+  return text;
+} 
 const WORKER_VERSION = '2.24'; 
 var BACKUP_RETAIN_COUNT_DEFAULT = 5;
 var BACKUP_MIN_RETAIN_COUNT_DEFAULT = 5;
@@ -866,16 +890,135 @@ async function performBackup(env, owner, repoName, branch, cloneUrl, tokenOverri
 
     const token = (typeof tokenOverride === 'string') ? tokenOverride : await getGithubToken(env, owner);
     let commitSha = "unknown";
-    try {
-      const commitRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}/commits/${branch}`, {
-        headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
-      });
-      if (commitRes.ok) commitSha = (await commitRes.json()).sha || "unknown";
-    } catch (e) {}
+    let isPrivate = false;
+    let tokenValid = false;
 
+    // ===== 第一步：预检 Token 有效性（GET /user 是唯一稳定返回 401 的时机）=====
+    if (token) {
+      try {
+        const userRes = await fetch('https://api.github.com/user', {
+          headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+        });
+        if (userRes.status === 401) {
+          throw new Error("errTokenInvalidOrExpiredMsg");
+        }
+        if (userRes.ok) {
+          tokenValid = true;
+        }
+      } catch (e) {
+        // 如果已经抛出我们自己的错误码，直接透传
+        if (typeof e.message === 'string' && e.message.startsWith('errTokenInvalidOrExpired')) {
+          throw e;
+        }
+        // 网络错误不阻断主流程，交给后续请求判定
+        console.warn('预检 /user 失败:', e.message);
+      }
+
+      // Token 有效时顺便检查是否带 repo scope（通过 X-OAuth-Scopes 响应头）
+      try {
+        // 用一个轻量接口顺便取 scope（commits 接口若有权限就能看到）
+        const scopeCheck = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
+          headers: { "Authorization": `token ${token}`, "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+        });
+        if (scopeCheck.ok) {
+          const repoMeta = await scopeCheck.json();
+          isPrivate = !!repoMeta.private;
+          const scopes = scopeCheck.headers.get('X-OAuth-Scopes');
+          if (isPrivate && scopes && !scopes.split(',').map(s => s.trim()).includes('repo')) {
+            throw new Error("errTokenNoRepoScopeMsg");
+          }
+        } else if (scopeCheck.status === 403) {
+          const remaining = scopeCheck.headers.get('X-RateLimit-Remaining');
+          if (remaining === '0') {
+            throw new Error("errGithubRateLimitMsg");
+          }
+        } else if (scopeCheck.status === 451) {
+          throw new Error("errGithubBlockedMsg|" + repoFullName);
+        } else if (scopeCheck.status === 404) {
+          // Token 有效但仓库 404：要么真不存在，要么 Token 无访问权限（例如 fine-grained 未勾选该仓库）
+          // 尝试游客身份访问确认是不是公开库
+          const anonCheck = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
+            headers: { "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+          });
+          if (anonCheck.ok) {
+            // 公开库但带 Token 反而 404？一般不会发生，异常情况下走游客请求
+            isPrivate = false;
+          } else {
+            throw new Error("errRepoAccessDenied|" + repoFullName);
+          }
+        }
+      } catch (e) {
+        if (typeof e.message === 'string' && (e.message.startsWith('errTokenNoRepoScope') || e.message.startsWith('errGithubRateLimit') || e.message.startsWith('errGithubBlocked') || e.message.startsWith('errRepoAccessDenied'))) {
+          throw e;
+        }
+        console.warn('仓库预检失败:', e.message);
+      }
+    } else {
+      // 无 Token：先尝试游客身份探测仓库
+      try {
+        const anonRepoCheck = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, {
+          headers: { "Accept": "application/vnd.github.v3+json", "User-Agent": "github-backup-worker-cloudflare" }
+        });
+        if (anonRepoCheck.status === 404) {
+          // 先查分支能否访问，若仓库本身能访问是分支问题；这里 404 = 仓库确实不存在或私有
+          // 没有 Token 无法区分私有库，但直接给出"未配置 Token"比"仓库不存在"更准确
+          throw new Error("errNoGithubTokenMsg");
+        }
+        if (anonRepoCheck.status === 403) {
+          const remaining = anonRepoCheck.headers.get('X-RateLimit-Remaining');
+          if (remaining === '0') {
+            throw new Error("errGithubRateLimitMsg");
+          }
+        }
+        if (anonRepoCheck.status === 451) {
+          throw new Error("errGithubBlockedMsg|" + repoFullName);
+        }
+        if (anonRepoCheck.ok) {
+          const repoMeta = await anonRepoCheck.json();
+          isPrivate = !!repoMeta.private;
+          // 如果探测结果显示是私有库但又没有 Token，提示需要配置 Token
+          if (isPrivate) {
+            throw new Error("errNoGithubTokenMsg");
+          }
+        }
+      } catch (e) {
+        if (typeof e.message === 'string' && (e.message.startsWith('errNoGithubToken') || e.message.startsWith('errGithubRateLimit') || e.message.startsWith('errGithubBlocked'))) {
+          throw e;
+        }
+        console.warn('无Token仓库探测失败:', e.message);
+      }
+    }
+
+    // ===== 第二步：查询提交 SHA，顺带识别分支不存在 =====
+    try {
+      const commitHeaders = {
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "github-backup-worker-cloudflare"
+      };
+      if (token) commitHeaders["Authorization"] = `token ${token}`;
+      const commitRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}/commits/${branch}`, { headers: commitHeaders });
+      if (commitRes.ok) {
+        commitSha = (await commitRes.json()).sha || "unknown";
+      } else if (commitRes.status === 422 || commitRes.status === 404) {
+        // 422 = 分支不存在（GitHub 返回"Unprocessable Entity"：No commit found for SHA/branch）
+        throw new Error(`errBranchNotFoundMsg|${repoFullName}|${branch}`);
+      } else if (commitRes.status === 401 && token) {
+        throw new Error("errTokenInvalidOrExpiredMsg");
+      } else if (commitRes.status === 403) {
+        const remaining = commitRes.headers.get('X-RateLimit-Remaining');
+        if (remaining === '0') {
+          throw new Error("errGithubRateLimitMsg");
+        }
+      }
+    } catch (e) {
+      if (typeof e.message === 'string' && (e.message.startsWith('errBranchNotFound') || e.message.startsWith('errTokenInvalid') || e.message.startsWith('errGithubRateLimit'))) {
+        throw e;
+      }
+      console.warn('获取 commit 失败，继续:', e.message);
+    }
+
+    // ===== 第三步：下载 tarball =====
     const tarballUrl = `https://api.github.com/repos/${owner}/${repoName}/tarball/refs/heads/${branch}`;
-    
-    // 智能构建请求头
     const requestHeaders = {
       "Accept": "application/vnd.github.v3+json",
       "User-Agent": "github-backup-worker-cloudflare"
@@ -884,30 +1027,39 @@ async function performBackup(env, owner, repoName, branch, cloneUrl, tokenOverri
       requestHeaders["Authorization"] = `token ${token}`;
     }
 
-    // 第一次尝试：有 Token 就带上，没 Token 就是游客请求
     let response = await fetch(tarballUrl, { headers: requestHeaders });
-    
-    // 如果失败（比如 Token 没权限但其实是公开库），以纯游客身份再试一次
-    if (!response.ok && token && (response.status === 404 || response.status === 401)) {
+
+    // 仅在"已确认是公开库"时才降级为游客重试，避免无意义请求掩盖真实错误
+    if (!response.ok && tokenValid && !isPrivate && (response.status === 404 || response.status === 401)) {
       response = await fetch(tarballUrl, {
-        headers: { 
-          "Accept": "application/vnd.github.v3+json", 
-          "User-Agent": "github-backup-worker-cloudflare" 
+        headers: {
+          "Accept": "application/vnd.github.v3+json",
+          "User-Agent": "github-backup-worker-cloudflare"
         }
       });
     }
-    
-    // 如果重试后依然失败，抛出精准错误（写入失败日志）
+
+    // 精准错误分类
     if (!response.ok) {
-      if (response.status === 404) {
-        // 带 Token 仍 404，大概率是私有库权限不足；无 Token 则是仓库不存在
-        if (token) {
-          throw new Error("errRepoAccessDenied|" + repoFullName);
-        }
-        throw new Error("errRepoNotFoundMsg|" + repoFullName);
-      }
       if (response.status === 401) {
-        throw new Error("errGithubTokenExpired");
+        throw new Error("errTokenInvalidOrExpiredMsg");
+      }
+      if (response.status === 403) {
+        const remaining = response.headers.get('X-RateLimit-Remaining');
+        if (remaining === '0') {
+          throw new Error("errGithubRateLimitMsg");
+        }
+        throw new Error("errRepoAccessDenied|" + repoFullName);
+      }
+      if (response.status === 404) {
+        // 走到这里说明前面 commits 接口可能没被走到（网络异常兜底），再次尝试判断分支
+        throw new Error(`errBranchNotFoundMsg|${repoFullName}|${branch}`);
+      }
+      if (response.status === 451) {
+        throw new Error("errGithubBlockedMsg|" + repoFullName);
+      }
+      if (response.status === 429) {
+        throw new Error("errGithubRateLimitMsg");
       }
       throw new Error(`errGithubApi|${response.status}`);
     }
@@ -965,7 +1117,8 @@ async function performBackup(env, owner, repoName, branch, cloneUrl, tokenOverri
     
     // 发送失败通知：主渠道和灾备邮箱独立判断，都配置就都发送
     try {
-      const msg = `🚨 [GitHub 灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`;
+      const readableError = translateError(errorMsg);
+      const msg = `🚨 [GitHub 灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${readableError}`;
       const title = "🚨 GitHub灾备告警";
       
       // 1. 主渠道发送（钉钉/Server酱/Slack/Discord/飞书/自定义）
@@ -2178,6 +2331,23 @@ function adminPageHtml(dict) {
           displayError = t('errGithubApi', { status });
         } else if (log.error_msg === 'errGithubTokenExpired') {
           displayError = t('errGithubTokenExpired');
+        } else if (log.error_msg === 'errNoGithubTokenMsg' || log.error_msg === 'errNoGithubToken') {
+          displayError = t('errNoGithubTokenMsg');
+        } else if (log.error_msg === 'errTokenInvalidOrExpiredMsg' || log.error_msg === 'errTokenInvalidOrExpired') {
+          displayError = t('errTokenInvalidOrExpiredMsg');
+        } else if (log.error_msg === 'errTokenNoRepoScopeMsg' || log.error_msg === 'errTokenNoRepoScope') {
+          displayError = t('errTokenNoRepoScopeMsg');
+        } else if (log.error_msg && log.error_msg.startsWith('errBranchNotFoundMsg')) {
+          const parts = log.error_msg.split('|');
+          displayError = t('errBranchNotFoundMsg', { repo: parts[1] || '', branch: parts[2] || '' });
+        } else if (log.error_msg === 'errGithubRateLimitMsg' || log.error_msg === 'errGithubRateLimit') {
+          displayError = t('errGithubRateLimitMsg');
+        } else if (log.error_msg && log.error_msg.startsWith('errGithubBlockedMsg')) {
+          const repo = log.error_msg.split('|')[1] || '';
+          displayError = t('errGithubBlockedMsg', { repo });
+        } else if (log.error_msg && log.error_msg.startsWith('errRepoAccessDenied')) {
+          const repo = log.error_msg.split('|')[1] || '';
+          displayError = t('errRepoAccessDenied', { repo });
         }
 
         const cells = [

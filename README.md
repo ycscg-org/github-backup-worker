@@ -168,7 +168,7 @@ npx wrangler secret put ADMIN_PASSWORD
 用任意名字把 Token 写进 Secret（命名只能含大写字母、数字、下划线）：
 
 ```bash
-npx wrangler secret put GITHUB_TOKEN_YCSCG     # 粘贴上一步生成的 github_pat_xxx
+npx wrangler secret put GITHUB_TOKEN_USER_A     # 粘贴上一步生成的 github_pat_xxx
 ```
 
 **第三步：在管理面板绑定**
@@ -176,8 +176,8 @@ npx wrangler secret put GITHUB_TOKEN_YCSCG     # 粘贴上一步生成的 github
 打开管理面板的「GitHub Token 绑定配置」，一行一条填写「账号 / 组织名 = Secret 键名」，点「保存绑定配置」生效：
 
 ```text
-ycscg-org = GITHUB_TOKEN_YCSCG
-other-org = GITHUB_TOKEN_ACME
+ycscg = GITHUB_TOKEN_USER_A
+other-org = GITHUB_TOKEN_ORG_A
 ```
 
 - 绑定关系保存在 D1 中，**不写进 `wrangler.toml`**；保存时会校验对应的 Secret 确实存在。
@@ -244,7 +244,7 @@ npx wrangler deploy
 |---|---|---|
 | `WEBHOOK_SECRET` | 是 | Webhook HMAC 签名校验密钥 |
 | `ADMIN_PASSWORD` | 是 | 管理面板登录密码 |
-| 自定义名称（如 `GITHUB_TOKEN_YCSCG`） | 否 | 为指定账号 / 组织绑定的专用 Token，需在面板「绑定配置」中引用 |
+| 自定义名称（如 `GITHUB_TOKEN_USER_A`） | 否 | 为指定账号 / 组织绑定的专用 Token，需在面板「绑定配置」中引用 |
 
 - 组织与 Token 的绑定关系保存在管理面板（D1 的 `settings` 表），不写在 `wrangler.toml` 中。
 

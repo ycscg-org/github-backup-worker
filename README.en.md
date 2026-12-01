@@ -170,7 +170,7 @@ Skip this section if you only back up public repositories — the Worker will fe
 Store the Token under any name (the name may contain only uppercase letters, digits, and underscores):
 
 ```bash
-npx wrangler secret put GITHUB_TOKEN_YCSCG     # paste the github_pat_xxx generated above
+npx wrangler secret put GITHUB_TOKEN_USER_A     # paste the github_pat_xxx generated above
 ```
 
 **Step 3: Bind it in the admin panel**
@@ -178,8 +178,8 @@ npx wrangler secret put GITHUB_TOKEN_YCSCG     # paste the github_pat_xxx genera
 Open "GitHub Token Binding Config" in the admin panel and fill in one line per binding as "account / organization = Secret key name", then click "Save Bindings" to apply:
 
 ```text
-ycscg-org = GITHUB_TOKEN_YCSCG
-other-org = GITHUB_TOKEN_ACME
+ycscg = GITHUB_TOKEN_USER_A
+other-org = GITHUB_TOKEN_ORG_A
 ```
 
 - Bindings are stored in D1 and **are not written into `wrangler.toml`**; saving verifies that the referenced Secret actually exists.
@@ -246,7 +246,7 @@ Visit the Worker root path and log in with `ADMIN_PASSWORD`. The top-right corne
 |---|---|---|
 | `WEBHOOK_SECRET` | Yes | Webhook HMAC signature verification key |
 | `ADMIN_PASSWORD` | Yes | Admin panel login password |
-| Custom name (e.g. `GITHUB_TOKEN_YCSCG`) | No | A dedicated Token bound to a specific account / organization, referenced in the panel's "Binding Config" |
+| Custom name (e.g. `GITHUB_TOKEN_USER_A`) | No | A dedicated Token bound to a specific account / organization, referenced in the panel's "Binding Config" |
 
 - The binding between organizations and Tokens is stored in the admin panel (the D1 `settings` table), not in `wrangler.toml`.
 

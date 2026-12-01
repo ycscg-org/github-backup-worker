@@ -63,6 +63,11 @@ main = "src/index.js"
 # backup, download, notifications, and the admin panel.
 compatibility_date = "2026-11-30"
 
+# Enable sending failure notifications to email.
+# EMAIL is the binding name (i.e. env.EMAIL in code), not an email address — leave it as is; set the sender address in the admin panel.
+[[send_email]]
+name = "EMAIL"
+
 # ──────────────── Default access endpoint ────────────────
 # Both settings are commented out here: with neither workers_dev nor
 # preview_urls declared, users who have no custom domain automatically get the free default
@@ -71,19 +76,12 @@ compatibility_date = "2026-11-30"
 #preview_urls = false
 
 # ──────────────── Custom domain ────────────────
-# Method: Custom Domain. On deploy, Cloudflare automatically creates the proxied
-# (orange-cloud) DNS record for this Worker and issues the certificate — no manual DNS record
 # is needed. Prerequisite: your custom apex domain is already hosted in your Cloudflare account.
-# Note: if you have no custom domain, or you only want to use the free default *.workers.dev
-# address (often unreachable from mainland China, fine outside), comment out the three lines below.
+# Method: Custom Domain. On deploy, Cloudflare automatically creates the proxied (orange-cloud) DNS record for this Worker and issues the certificate — no manual DNS record
+# Note: if you have no custom domain, or you only want to use the free default *.workers.dev address (often unreachable from mainland China, fine outside), comment out the three lines below.
 [[routes]]
 pattern = "fkgit.ai99cn.com"   # replace with your custom domain, otherwise the deploy will fail
 custom_domain = true
-
-# Enable sending failure notifications to email.
-# EMAIL is the binding name (i.e. env.EMAIL in code), not an email address — leave it as is; set the sender address in the admin panel.
-[[send_email]]
-name = "EMAIL"
 
 # Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]

@@ -20,7 +20,7 @@
 
 - Cloudflare 账号（免费额度即可；如需更大存储或更长执行时间，可升级付费计划）
 - Node.js 18+
-- （可选）GitHub Fine-grained Token：**仅在需要备份私有仓库、或避免单小时 API 限流时才需要配置**。只备份公开仓库无需 Token。
+- （可选）GitHub Fine-grained Token：**仅在需要备份私有仓库、全量备份组织或避免单小时 API 限流时才需要配置**。只备份公开仓库无需 Token。
 
 ## 部署步骤
 
@@ -62,6 +62,11 @@ main = "src/index.js"
 # 升级此项等于一次运行时升级，请单独提交并回归测试备份、下载、通知、面板四项功能。
 compatibility_date = "2026-11-30"
 
+# 开启故障通知发送到邮箱功能
+# EMAIL 是绑定名（对应代码中的 env.EMAIL），不是邮箱地址，请勿修改；发件地址在管理面板中填写。
+[[send_email]]
+name = "EMAIL"
+
 # ────────────────默认访问入口设置 ────────────────
 # 此处已加注释，没有显式声明 workers_dev 和 preview_urls 设置，
 # 无自定义域名的用户首次部署会自动获得默认免费的 *.workers.dev 地址。
@@ -69,19 +74,12 @@ compatibility_date = "2026-11-30"
 #preview_urls = false
 
 # ──────────────── 自定义域名设置 ────────────────
-# 方式：Custom Domain，部署时由 Cloudflare 自动为该 Worker 创建
-# 代理（橙色云）DNS 记录并签发证书，不需要先去 DNS 里手动添加记录。
 # 前置条件：你的自定义主域名已托管在 Cloudflare 账号。
-# 注意：若你没有自定义域名、或只想通过 Cloudflare 提供的默认免费 *.workers.dev
-# 地址访问（中国大陆网络下常无法访问，境外正常），把下面三行注释掉即可。
+# 方式：Custom Domain，部署时由 Cloudflare 自动为该 Worker 创建代理（橙色云）DNS 记录并签发证书，不需要先去 DNS 里手动添加记录。
+# 注意：若你没有自定义域名、或只想通过 Cloudflare 提供的默认免费 *.workers.dev  地址访问（中国大陆网络下常无法访问，境外正常），把下面三行注释掉即可。
 [[routes]]
 pattern = "fkgit.ai99cn.com"   # 替换为你的自定义域名，否则会报错
 custom_domain = true
-
-# 开启故障通知发送到邮箱功能
-# EMAIL 是绑定名（对应代码中的 env.EMAIL），不是邮箱地址，请勿修改；发件地址在管理面板中填写。
-[[send_email]]
-name = "EMAIL"
 
 # 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 [[d1_databases]]

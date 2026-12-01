@@ -2,39 +2,63 @@ name = "github-backup-worker"
 main = "src/index.js"
 
 # 运行时行为版本：决定 Cloudflare Workers 采用哪套运行时语义。
+# Runtime behavior version: selects which set of Cloudflare Workers runtime semantics applies.
 # 升级此项等于一次运行时升级，请单独提交并回归测试备份、下载、通知、面板四项功能。
+# Upgrading this is a runtime upgrade: commit it on its own and re-test all four features — backup, download, notifications, and the admin panel.
 compatibility_date = "2026-11-30"
 
-# 自定义域名路由（可选）：替换为你在 Worker 中绑定的域名与所属 Zone。
-# 如果你的 Worker 没有绑定自定义域名，请把下面这三行用 # 注释掉。
-routes = [
-  { pattern = "fkgit.ai99cn.com/*", zone_name = "ai99cn.com" }
-]
+# ────────────────默认访问入口设置 ────────────────
+# ──────────────── Default access endpoint ────────────────
+# 此处已加注释，没有显式声明workers_dev和preview_urls设置，无自定义域名的用户首次部署会自动获得默认免费 *.workers.dev 地址。
+# Both settings are commented out here: with neither workers_dev nor preview_urls declared, users who have no custom domain automatically get the free default *.workers.dev address on their first deploy.
+#workers_dev = true
+#preview_urls = false
+
+# ──────────────── 自定义域名设置 ────────────────
+# ──────────────── Custom domain ────────────────
+# 方式：Custom Domain ,部署时由 Cloudflare 自动为该worker创建代理（橙色云）DNS 记录并签发证书。
+# Method: Custom Domain. On deploy, Cloudflare automatically creates the proxied (orange-cloud) DNS record for this Worker and issues the certificate.
+# 前置条件：你的自定义主域名已托管在 Cloudflare 账号。
+# Prerequisite: your custom apex domain is already hosted in your Cloudflare account.
+# 注意：若你没有自定义域名或只想通过 Cloudflare 提供的默认免费 *.workers.dev 地址访问（中国大陆网络下 *.workers.dev 常无法访问，境外正常），把下面三行注释掉即可。
+# Note: if you have no custom domain, or you only want to use the free default *.workers.dev address (often unreachable from mainland China, fine outside), just comment out the three lines below.
+[[routes]]
+pattern = "fkgit.ai99cn.com" # 替换为你的自定义域名，否则会报错 / Replace with your custom domain, otherwise the deploy will fail
+custom_domain = true
 
 # 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
+# Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]
 binding = "DB"
 database_name = "github-backup-db"
-database_id = "66666f4a-d0f9-486d-8541-137199dd8468" # 替换为你的 D1 Database ID
+database_id = "66666f4a-d0f9-486d-8541-137199dd8468" # 替换为你的 D1 Database ID / Replace with your D1 Database ID
 
 # 绑定 R2 存储桶：填写你创建的桶名
+# Bind the R2 bucket: enter the bucket name you created.
 [[r2_buckets]]
 binding = "BUCKET"
-bucket_name = "github-backup-bucket" # 替换为你的 R2 Bucket Name
-
+bucket_name = "github-backup-bucket" # 替换为你的 R2 Bucket Name / Replace with your R2 Bucket Name
 
 # 绑定 KV 命名空间：控制台 Workers & Pages → KV 可看到 Namespace ID
+# Bind the KV namespace: the Namespace ID is shown under Workers & Pages → KV in the dashboard.
 [[kv_namespaces]]
 binding = "KV"
-id = "7109ce428e324caa821c8bd2722a236b" # 替换为你自己创建的 KV 命名空间 ID
+id = "7109ce428e324caa821c8bd2722a236b" # 替换为你自己创建的 KV 命名空间 ID / Replace with the KV Namespace ID you created
 
 # 邮件发送绑定：仅"电子邮箱"通知渠道需要。
+# Email sending binding: only needed for the "Email" notification channel.
 # 未开通 Cloudflare Email Service 时保留此段也不影响其他渠道使用；
+# Keeping this block when Cloudflare Email Service is not enabled does not affect the other channels.
 # 开通后需重新部署一次才会生效。
+# After enabling it, one more deploy is required for the binding to take effect.
 [[send_email]]
 name = "EMAIL"
 
 # 以下敏感变量请勿写在本文件中，改用 wrangler secret put <名称> 设置：
+# Do not put the following secrets in this file; set them with `wrangler secret put <NAME>` instead:
 #   WEBHOOK_SECRET  GitHub Webhook 的 Secret（必填）
+#   WEBHOOK_SECRET  GitHub Webhook Secret (required)
 #   ADMIN_PASSWORD  管理面板登录密码（必填）
+#   ADMIN_PASSWORD  Admin panel login password (required)
 #   GITHUB_TOKEN    可选的全局 GitHub Token（仅在账号/组织未单独绑定 Token 时作为兜底使用）
+#   GITHUB_TOKEN    Optional global GitHub Token (used only as a fallback when an account/org has no token bound to it)

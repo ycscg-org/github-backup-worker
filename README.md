@@ -52,33 +52,52 @@ npx wrangler kv namespace create bakgit-status-kv
 
 ### 4. 修改配置文件（⚠️ 最重要的一步）
 
-打开根目录的 `wrangler.toml`，把标注「替换」的值改成你自己账号下的资源。完整模板如下：
+打开根目录的 `wrangler.toml`，把域名与各项资源 ID 换成你自己账号下的资源（仓库中已填作者自用的示例值）。注释里已写明运行时版本、默认入口与自定义域名的取舍，完整模板如下：
 
 ```toml
 name = "github-backup-worker"
 main = "src/index.js"
-compatibility_date = "2024-01-01"
 
-# 自定义域名路由；若未绑定自定义域名，用 # 注释掉这三行
-routes = [
-  { pattern = "fkgit.ai99cn.com/*", zone_name = "ai99cn.com" }
-]
+# 运行时行为版本：决定 Cloudflare Workers 采用哪套运行时语义。
+# 升级此项等于一次运行时升级，请单独提交并回归测试备份、下载、通知、面板四项功能。
+compatibility_date = "2026-11-30"
 
-# 绑定 D1 数据库
+# ────────────────默认访问入口设置 ────────────────
+# 此处已加注释，没有显式声明 workers_dev 和 preview_urls 设置，
+# 无自定义域名的用户首次部署会自动获得默认免费的 *.workers.dev 地址。
+#workers_dev = true
+#preview_urls = false
+
+# ──────────────── 自定义域名设置 ────────────────
+# 方式：Custom Domain，部署时由 Cloudflare 自动为该 Worker 创建
+# 代理（橙色云）DNS 记录并签发证书，不需要先去 DNS 里手动添加记录。
+# 前置条件：你的自定义主域名已托管在 Cloudflare 账号。
+# 注意：若你没有自定义域名、或只想通过 Cloudflare 提供的默认免费 *.workers.dev
+# 地址访问（中国大陆网络下常无法访问，境外正常），把下面三行注释掉即可。
+[[routes]]
+pattern = "fkgit.ai99cn.com"   # 替换为你的自定义域名，否则会报错
+custom_domain = true
+
+# 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 [[d1_databases]]
 binding = "DB"
 database_name = "github-backup-db"
 database_id = "66666f4a-d0f9-486d-8541-137199dd8468"   # 替换为你的 D1 Database ID
 
-# 绑定 R2 存储桶
+# 绑定 R2 存储桶：填写你创建的桶名
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "github-backup-bucket"   # 替换为你的 R2 Bucket Name
 
-# 绑定 KV 命名空间
+# 绑定 KV 命名空间：控制台 Workers & Pages → KV 可看到 Namespace ID
 [[kv_namespaces]]
 binding = "KV"
-id = "7109ce428e324caa821c8bd2722a236b"   # 替换为你的 KV 命名空间 ID
+id = "7109ce428e324caa821c8bd2722a236b"   # 替换为你自己创建的 KV 命名空间 ID
+
+# 邮件发送绑定：仅"电子邮箱"通知渠道需要，详见下文「启用邮箱通知」。
+# 未开通 Cloudflare Email Service 时保留此段也不影响其他渠道使用；开通后需重新部署一次才会生效。
+[[send_email]]
+name = "EMAIL"
 ```
 
 逐项说明（三个绑定名 `DB`、`BUCKET`、`KV` 都必须保持原样，改了代码会取不到）：
@@ -86,7 +105,7 @@ id = "7109ce428e324caa821c8bd2722a236b"   # 替换为你的 KV 命名空间 ID
 - **`database_id`**：执行 `npx wrangler d1 list`，复制 `github-backup-db` 的 UUID 填入。
 - **`bucket_name`**：执行 `npx wrangler r2 bucket list`，填入你创建的桶名。
 - **`id`（KV）**：填入 `kv namespace create` 输出的 ID。
-- **`routes`**：`ai99cn.com` 是作者自用域名，改成你自己的「子域名 + 主域名」；没有自定义域名就给这三行都加 `#` 注释掉，否则部署会报「找不到该域名」。
+- **`routes`（自定义域名）**：把 `pattern` 改成你自己的「子域名 + 主域名」（Custom Domain 写法**不带 `/*`**），部署时 Cloudflare 会自动创建并托管该主机名的代理 DNS 记录、签发证书，无需在控制台手动绑定。若该主机名上已有旧的 A / AAAA / CNAME 记录，或 Worker → Settings → Domains & Routes 里留有同名路由，需先删除，否则部署报 `already has externally managed DNS records`（code 100117）。没有自定义域名就注释掉这三行，用 `*.workers.dev` 地址访问。
 
 > Secret 与各组织的 Token 都在第 6 步配置，本文件不需要 `[vars]`。
 
@@ -172,7 +191,9 @@ other-org = GITHUB_TOKEN_ACME
 npx wrangler deploy
 ```
 
-部署后得到 `https://github-backup-worker.<你的子域>.workers.dev`。如需绑定自定义域名，在 Cloudflare 控制台为 Worker 绑定 Custom Domain，并把 `wrangler.toml` 的 `routes` 改成你的域名后重新 `deploy`。
+部署后得到 `https://github-backup-worker.<你的子域>.workers.dev`。自定义域名已在 `wrangler.toml` 的 `[[routes]]`（`custom_domain = true`）中声明，部署时会自动创建该主机名的代理 DNS 记录并签发证书，无需在控制台手动绑定；换域名只改这一处，重新 `deploy` 即可。
+
+> **中国大陆网络环境下 `*.workers.dev` 可能无法访问**（DNS 污染或连接被阻断），请改用自定义域名访问；该地址在境外可正常打开。第 8 步 Webhook 的 Payload URL 也建议统一填自定义域名，避免日后排查混乱。
 
 ### 8. 配置 GitHub Webhook
 

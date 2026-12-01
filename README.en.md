@@ -52,33 +52,55 @@ npx wrangler kv namespace create bakgit-status-kv
 
 ### 4. Edit the configuration file (⚠️ the most important step)
 
-Open `wrangler.toml` in the root directory and replace every value marked "replace" with the resource under your own account. The full template is below:
+Open `wrangler.toml` in the root directory and replace the domain and resource IDs with your own resources (the committed file already contains the author's own values as examples). The comments spell out the trade-offs for the runtime version, the default endpoint, and the custom domain. The full template is below:
 
 ```toml
 name = "github-backup-worker"
 main = "src/index.js"
-compatibility_date = "2024-01-01"
 
-# Custom domain route; comment out these three lines with # if you have no custom domain
-routes = [
-  { pattern = "fkgit.ai99cn.com/*", zone_name = "ai99cn.com" }
-]
+# Runtime behavior version: selects which set of Cloudflare Workers runtime semantics applies.
+# Upgrading this is a runtime upgrade: commit it on its own and re-test all four features —
+# backup, download, notifications, and the admin panel.
+compatibility_date = "2026-11-30"
 
-# Bind the D1 database
+# ──────────────── Default access endpoint ────────────────
+# Both settings are commented out here: with neither workers_dev nor
+# preview_urls declared, users who have no custom domain automatically get the free default
+# *.workers.dev address on their first deploy.
+#workers_dev = true
+#preview_urls = false
+
+# ──────────────── Custom domain ────────────────
+# Method: Custom Domain. On deploy, Cloudflare automatically creates the proxied
+# (orange-cloud) DNS record for this Worker and issues the certificate — no manual DNS record
+# is needed. Prerequisite: your custom apex domain is already hosted in your Cloudflare account.
+# Note: if you have no custom domain, or you only want to use the free default *.workers.dev
+# address (often unreachable from mainland China, fine outside), comment out the three lines below.
+[[routes]]
+pattern = "fkgit.ai99cn.com"   # replace with your custom domain, otherwise the deploy will fail
+custom_domain = true
+
+# Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]
 binding = "DB"
 database_name = "github-backup-db"
 database_id = "66666f4a-d0f9-486d-8541-137199dd8468"   # replace with your D1 Database ID
 
-# Bind the R2 bucket
+# Bind the R2 bucket: enter the bucket name you created.
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "github-backup-bucket"   # replace with your R2 Bucket Name
 
-# Bind the KV namespace
+# Bind the KV namespace: the Namespace ID is shown under Workers & Pages → KV in the dashboard.
 [[kv_namespaces]]
 binding = "KV"
-id = "7109ce428e324caa821c8bd2722a236b"   # replace with your KV namespace ID
+id = "7109ce428e324caa821c8bd2722a236b"   # replace with the KV Namespace ID you created
+
+# Email sending binding: only needed for the "Email" notification channel (see "Enabling email
+# notifications" below). Keeping this block when Cloudflare Email Service is not enabled does not
+# affect the other channels; after enabling it, one more deploy is required for it to take effect.
+[[send_email]]
+name = "EMAIL"
 ```
 
 Item by item (all three binding names `DB`, `BUCKET`, and `KV` must be kept as-is, or the code cannot find them):
@@ -86,7 +108,7 @@ Item by item (all three binding names `DB`, `BUCKET`, and `KV` must be kept as-i
 - **`database_id`**: run `npx wrangler d1 list` and copy the UUID of `github-backup-db`.
 - **`bucket_name`**: run `npx wrangler r2 bucket list` and use the bucket name you created.
 - **`id` (KV)**: use the ID printed by `kv namespace create`.
-- **`routes`**: `ai99cn.com` is the author's own domain — change it to your own "subdomain + root domain". If you have no custom domain, comment out all three lines with `#`, otherwise deployment fails with "domain not found".
+- **`routes` (custom domain)**: change `pattern` to your own "subdomain + root domain" (the Custom Domain form **has no `/*`**). On deploy, Cloudflare automatically creates and manages the proxied DNS record for that hostname and issues the certificate — no manual binding in the dashboard. If the hostname already has an old A / AAAA / CNAME record, or a same-named route under Worker → Settings → Domains & Routes, delete it first, or deployment fails with `already has externally managed DNS records` (code 100117). If you have no custom domain, comment out these three lines and use the `*.workers.dev` address.
 
 > Secrets and per-organization tokens are configured in step 6; this file needs no `[vars]`.
 
@@ -172,7 +194,9 @@ other-org = GITHUB_TOKEN_ACME
 npx wrangler deploy
 ```
 
-After deployment you get `https://github-backup-worker.<your-subdomain>.workers.dev`. To bind a custom domain, add a Custom Domain for the Worker in the Cloudflare dashboard, update the `routes` in `wrangler.toml` to your domain, and `deploy` again.
+After deployment you get `https://github-backup-worker.<your-subdomain>.workers.dev`. The custom domain is already declared in `wrangler.toml` (`[[routes]]` with `custom_domain = true`); Cloudflare creates the proxied DNS record and certificate during deploy, with no manual binding in the dashboard. To switch domains, change that one line and `deploy` again.
+
+> **On mainland China networks, `*.workers.dev` may be unreachable** (DNS pollution or blocked connections); use your custom domain instead. The address opens normally from outside mainland China. For the Webhook Payload URL in step 8, using the custom domain is also recommended.
 
 ### 8. Configure the GitHub Webhook
 

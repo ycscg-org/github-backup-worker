@@ -80,6 +80,11 @@ compatibility_date = "2026-11-30"
 pattern = "fkgit.ai99cn.com"   # replace with your custom domain, otherwise the deploy will fail
 custom_domain = true
 
+# Enable sending failure notifications to email.
+# EMAIL is the binding name (i.e. env.EMAIL in code), not an email address — leave it as is; set the sender address in the admin panel.
+[[send_email]]
+name = "EMAIL"
+
 # Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]
 binding = "DB"
@@ -96,11 +101,6 @@ bucket_name = "github-backup-bucket"   # replace with your R2 Bucket Name
 binding = "KV"
 id = "7109ce428e324caa821c8bd2722a236b"   # replace with the KV Namespace ID you created
 
-# Email sending binding: only needed for the "Email" notification channel (see "Enabling email
-# notifications" below). Keeping this block when Cloudflare Email Service is not enabled does not
-# affect the other channels; after enabling it, one more deploy is required for it to take effect.
-[[send_email]]
-name = "EMAIL"
 ```
 
 Item by item (all three binding names `DB`, `BUCKET`, and `KV` must be kept as-is, or the code cannot find them):
@@ -238,7 +238,7 @@ Visit the Worker root path and log in with `ADMIN_PASSWORD`. The top-right corne
     - **DingTalk**: put only the `access_token` part (the string after `access_token=` in the webhook URL).
     - **ServerChan / PushPlus**: put your SendKey.
     - **Slack / Discord / Feishu**: put the full Webhook URL.
-    - **Email**: requires your domain to be hosted on Cloudflare with Email Routing enabled, and a `send_email` binding in `wrangler.toml` (see below). The sender address must belong to that domain (e.g. `alert@yourdomain.com`); recipients can only be addresses **verified as destination addresses** in your Cloudflare account (free-plan restriction). Separate multiple recipients with commas.
+    - **Email**: requires your domain to be hosted on Cloudflare and onboarded to **Email Sending** (this service handles outbound mail and is separate from Email Routing, which handles inbound mail); a `send_email` binding in `wrangler.toml` is also required (see below). The sender address can be any address under that domain (e.g. `alert@yourdomain.com` — you do not need to create this mailbox in Cloudflare); recipients can only be addresses **verified as destination addresses** in your Cloudflare account (free-plan restriction). Separate multiple recipients with commas.
     - **Custom**: provide a full URL, a Content-Type, and a body template with `{{message}}` / `{{title}}` placeholders; this works with self-hosted relay Workers, n8n / Make / Zapier, third-party mail APIs, etc.
 - **Log list**: failed records are pinned to the top; successful records can be "Downloaded" or "Deleted", failed records can be "Retried" or "Deleted".
 
@@ -256,18 +256,20 @@ Visit the Worker root path and log in with `ADMIN_PASSWORD`. The top-right corne
 
 If you choose the **Email** channel, two extra steps are required (skip this if you only use Webhook channels such as DingTalk / Slack / ServerChan):
 
-1. **Add a send_email binding in `wrangler.toml`**:
+1. **Confirm the send_email binding in `wrangler.toml`** (already included by default — no change needed; `name = "EMAIL"` is the binding identifier, i.e. `env.EMAIL` in code, not the sender address):
 
    ```toml
    [[send_email]]
    name = "EMAIL"
    ```
 
-2. **Enable the Email service in the Cloudflare dashboard**:
+2. **Onboard the domain for Email Sending in the Cloudflare dashboard**:
 
-   - Open your domain (e.g. `yourdomain.com`) → **Email** → **Email Routing**, and enable it as prompted. Cloudflare automatically writes the required SPF / DKIM records to your DNS.
-   - Under **Email Workers** → **Email Service**, add the domain as a sending domain. After saving, you **must redeploy the Worker** (`npx wrangler deploy`) for the binding to take effect.
-   - In **Destination addresses**, add each mailbox you want to receive notifications at (QQ, 163, Gmail, etc.). Cloudflare will send a verification email; click the link inside to verify. Verified addresses are shared across all Workers under the same account, up to 200 total, and remain valid once verified.
+   - Go to **Compute > Email Service > Email Sending**, click **Onboard Domain**, and pick a domain already managed in your account. Cloudflare automatically adds bounce MX, SPF, and DKIM records under the `cf-bounce.your-domain` subdomain (usually effective within 5–15 minutes, up to 24 hours).
+   - Sending and receiving are separate services: this step only covers outbound mail and is independent of Email Routing (inbound). You do not need to enable anything for receiving.
+   - Under **Email Routing > Destination addresses**, add each mailbox you want to receive notifications at (QQ, 163, Gmail, etc.). Cloudflare sends a verification email; click the link inside to verify. Verified addresses are shared at the account level, up to 200 total, and remain valid once verified.
+
+   > If the Worker version you deployed **already includes** the `send_email` binding, no redeploy is needed after onboarding the sending domain; only a newly added binding requires running `npx wrangler deploy` once.
 
 3. **Configure in the panel**: in the notification settings of the admin panel, pick **Email**, set the sender address to any address under your domain (e.g. `alert@yourdomain.com` — you do not need to create this mailbox separately in Cloudflare), and set recipients to one or more of your verified addresses, separated by commas.
 

@@ -26,6 +26,11 @@ compatibility_date = "2026-11-30"
 pattern = "fkgit.ai99cn.com" # 替换为你的自定义域名，否则会报错 / Replace with your custom domain, otherwise the deploy will fail
 custom_domain = true
 
+# 开启故障通知发送到邮箱功能
+# Enable sending failure notifications to email.
+[[send_email]]
+name = "EMAIL"
+
 # 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 # Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]
@@ -44,15 +49,6 @@ bucket_name = "github-backup-bucket" # 替换为你的 R2 Bucket Name / Replace 
 [[kv_namespaces]]
 binding = "KV"
 id = "7109ce428e324caa821c8bd2722a236b" # 替换为你自己创建的 KV 命名空间 ID / Replace with the KV Namespace ID you created
-
-# 邮件发送绑定：仅"电子邮箱"通知渠道需要。
-# Email sending binding: only needed for the "Email" notification channel.
-# 未开通 Cloudflare Email Service 时保留此段也不影响其他渠道使用；
-# Keeping this block when Cloudflare Email Service is not enabled does not affect the other channels.
-# 开通后需重新部署一次才会生效。
-# After enabling it, one more deploy is required for the binding to take effect.
-[[send_email]]
-name = "EMAIL"
 
 # 以下敏感变量请勿写在本文件中，改用 wrangler secret put <名称> 设置：
 # Do not put the following secrets in this file; set them with `wrangler secret put <NAME>` instead:

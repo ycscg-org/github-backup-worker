@@ -78,6 +78,11 @@ compatibility_date = "2026-11-30"
 pattern = "fkgit.ai99cn.com"   # 替换为你的自定义域名，否则会报错
 custom_domain = true
 
+# 开启故障通知发送到邮箱功能
+# EMAIL 是绑定名（对应代码中的 env.EMAIL），不是邮箱地址，请勿修改；发件地址在管理面板中填写。
+[[send_email]]
+name = "EMAIL"
+
 # 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 [[d1_databases]]
 binding = "DB"
@@ -94,10 +99,6 @@ bucket_name = "github-backup-bucket"   # 替换为你的 R2 Bucket Name
 binding = "KV"
 id = "7109ce428e324caa821c8bd2722a236b"   # 替换为你自己创建的 KV 命名空间 ID
 
-# 邮件发送绑定：仅"电子邮箱"通知渠道需要，详见下文「启用邮箱通知」。
-# 未开通 Cloudflare Email Service 时保留此段也不影响其他渠道使用；开通后需重新部署一次才会生效。
-[[send_email]]
-name = "EMAIL"
 ```
 
 逐项说明（三个绑定名 `DB`、`BUCKET`、`KV` 都必须保持原样，改了代码会取不到）：
@@ -235,7 +236,7 @@ npx wrangler deploy
     - **钉钉**：目标填机器人的 `access_token`（地址 `access_token=` 后面的部分）。
     - **Server酱 / PushPlus**：目标填 SendKey。
     - **Slack / Discord / 飞书**：目标填完整 Webhook URL。
-    - **电子邮箱**：需要你自己的域名已托管在 Cloudflare、开启 Email Routing，并在 `wrangler.toml` 里添加 `send_email` 绑定（见下方）；发件地址为该域名下的地址（如 `alert@yourdomain.com`），收件地址只能填已在 Cloudflare 账号中**验证通过的目标邮箱**（免费计划限制），多个用逗号分隔。
+    - **电子邮箱**：需要你自己的域名已托管在 Cloudflare，并为其接入「电子邮件发送」服务（该服务负责发信，与收信用的「电子邮件路由」是两项独立服务）；`wrangler.toml` 里需有 `send_email` 绑定（见下方）。发件地址填该域名下的任意地址（如 `alert@yourdomain.com`，无需在 Cloudflare 单独创建此邮箱）；收件地址只能填已在 Cloudflare 账号中**验证通过的目标邮箱**（免费计划限制），多个用逗号分隔。
     - **自定义**：填完整 URL 与 Content-Type，body 模板支持 `{{message}}`、`{{title}}` 占位符；可用于对接自建转发 Worker、n8n / Make / Zapier、其它邮件服务 API 等。
 - **日志列表**：失败记录置顶显示；成功记录可「下载」或「删除」，失败记录可「重试」或「删除」。
 
@@ -253,18 +254,20 @@ npx wrangler deploy
 
 若选择「电子邮箱」渠道，需额外做两步配置（仅用钉钉/Slack/Server酱等 Webhook 渠道可跳过）：
 
-1. **在 `wrangler.toml` 中添加发信绑定**：
+1. **确认 `wrangler.toml` 中已有发信绑定**（仓库默认已包含，无需改动；`name = "EMAIL"` 是绑定名，对应代码里的 `env.EMAIL`，不是发件地址）：
 
    ```toml
    [[send_email]]
    name = "EMAIL"
    ```
 
-2. **在 Cloudflare 后台启用 Email 服务**：
+2. **在 Cloudflare 后台接入「电子邮件发送」服务**：
 
-   - 进入你的域名（如 `yourdomain.com`）→ **Email** → **Email Routing**，按提示启用，SPF / DKIM 记录会由 Cloudflare 自动写入 DNS。
-   - 进入 **Email Workers** → **Email Service**，把该域名添加为发件域名，保存后**必须重新部署一次 Worker**（`npx wrangler deploy`），绑定才会真正生效。
-   - 在 **Destination addresses** 中添加你要收信的收件邮箱（QQ、163、Gmail 均可），Cloudflare 会发一封验证邮件，点邮件里的链接完成验证。验证过的地址在同一账号下所有 Worker 中均可使用，共最多 200 个，一次验证长期有效。
+   - 进入 **计算（Compute）→ 电子邮件服务（Email Service）→ 电子邮件发送（Email Sending）**，点「接入域名」，从本账号已托管的域名中选一个并确认。Cloudflare 会自动在 `cf-bounce.你的域名` 子域写入退信 MX、SPF 与 DKIM 记录（通常 5–15 分钟生效，最长 24 小时）。
+   - 发信与收信是两项独立服务：这一步只管发信，与收信用的「电子邮件路由（Email Routing）」互不影响，不需要为收信开启任何东西。
+   - 在 **电子邮件路由（Email Routing）→ 目标地址（Destination addresses）** 中添加你要收信的邮箱（QQ、163、Gmail 均可），Cloudflare 会发一封验证邮件，点邮件里的链接完成验证。已验证地址为账号级共享，最多 200 个，验证一次长期有效。
+
+   > 若你部署的 Worker 版本**已经带上了** `send_email` 绑定，接入发信域名后**无需再次部署**即可发信；只有绑定是这次新加的，才需要执行一次 `npx wrangler deploy`。
 
 3. **面板配置**：在管理面板通知设置中选「电子邮箱」，发件地址填该域名下的任意地址（如 `alert@yourdomain.com`，无需在 Cloudflare 额外创建此邮箱），收件地址填你已验证的目标邮箱，多个用逗号分隔。
 

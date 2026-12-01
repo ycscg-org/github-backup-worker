@@ -6,12 +6,11 @@ var BACKUP_MIN_RETAIN_COUNT_DEFAULT = 5;
 var BACKUP_FAILED_RETAIN_COUNT_DEFAULT = 10; 
 
 // 支持的通知渠道（保存时据此校验，新增渠道只需在此追加）
-var ALERT_CHANNELS = ['dingtalk','slack','discord','feishu','serverchan','email','custom'];
+var ALERT_CHANNELS = ['dingtalk','slack','discord','feishu','serverchan','custom'];
 
 // ---------- 工具 ----------
 // 按用户显式选择的通知渠道构造请求；不再隐式按域名猜平台
-// channel: dingtalk | slack | discord | feishu | serverchan | email | custom
-// 其中 email 不走 HTTP，改用 Cloudflare Email 绑定(env.EMAIL)，见 sendAlertNotification
+// channel: dingtalk | slack | discord | feishu | serverchan | custom
 // target: 对 dingtalk 填 access_token；对 slack/discord/feishu/custom 填完整 Webhook URL；对 serverchan 填 SendKey
 // customTemplate: 仅 custom 时使用，格式 "Content-Type\n{{body模板含{{message}}}}",如 "application/json\n{"content":"{{message}}"}"
 function buildAlertPayload(channel, target, customTemplate, message, title) {
@@ -77,33 +76,45 @@ function buildAlertPayload(channel, target, customTemplate, message, title) {
 
 // 统一发送入口：邮件走 Cloudflare Email 绑定(env.EMAIL)，其余渠道走 HTTP fetch
 // emailFrom: 仅 email 渠道使用，必须是本 Cloudflare 账号域名下的发件地址
-async function sendAlertNotification(env, channel, target, customTemplate, emailFrom, message, title) {
-  if (channel === 'email') {
-    if (!env.EMAIL) throw new Error('EMAIL_NOT_BOUND');
-    const from = (emailFrom || '').trim();
-    if (!from) throw new Error('EMAIL_FROM_MISSING');
-    const to = (target || '').split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
-    if (to.length === 0) throw new Error('EMAIL_TO_MISSING');
-    await env.EMAIL.send({ from, to, subject: title, text: message });
-    return { ok: true, status: 200, text: 'sent' };
-  }
+async function sendAlertNotification(env, channel, target, customTemplate, message, title) {
   const { url, contentType, payload } = buildAlertPayload(channel, target, customTemplate, message, title);
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': contentType }, body: payload });
   return { ok: res.ok, status: res.status, text: res.statusText };
 }
 
-// 从数据库读取已保存的告警配置。测试发送与真实告警共用此函数，
+// 灾备邮箱独立发送函数，与主渠道逻辑分离
+async function sendBackupEmail(env, from, to, message, title) {
+  if (!env.EMAIL) throw new Error('EMAIL_NOT_BOUND');
+  const fromTrim = (from || '').trim();
+  if (!fromTrim) throw new Error('EMAIL_FROM_MISSING');
+  const toList = (to || '').split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
+  if (toList.length === 0) throw new Error('EMAIL_TO_MISSING');
+  await env.EMAIL.send({ from: fromTrim, to: toList, subject: title, text: message });
+  return { ok: true, status: 200, text: 'sent' };
+}
+
+// 从数据库读取已保存的主渠道告警配置。测试发送与真实告警共用此函数，
 // 保证两者使用同一份"已保存设置"，不受前端表单临时状态影响。
 async function getAlertConfig(env) {
   const chRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_channel'").first();
   const tgtRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_webhook'").first();
   const tplRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_template'").first();
-  const fromRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_from'").first();
   return {
     channel: (chRow && chRow.value) ? chRow.value : 'dingtalk',
     target: (tgtRow && tgtRow.value) ? tgtRow.value.trim() : '',
-    template: (tplRow && tplRow.value) ? tplRow.value : '',
-    emailFrom: (fromRow && fromRow.value) ? fromRow.value.trim() : ''
+    template: (tplRow && tplRow.value) ? tplRow.value : ''
+  };
+}
+
+// 从数据库读取灾备邮箱配置，独立于主渠道
+async function getBackupEmailConfig(env) {
+  const enabledRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_enabled'").first();
+  const fromRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_from'").first();
+  const toRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'alert_email_to'").first();
+  return {
+    enabled: (enabledRow && enabledRow.value) === 'true',
+    from: (fromRow && fromRow.value) ? fromRow.value.trim() : '',
+    to: (toRow && toRow.value) ? toRow.value.trim() : ''
   };
 }
 
@@ -262,6 +273,9 @@ var index_default = {
     if (pathname === "/api/settings/test-webhook" && request.method === "POST") {
       return await handleTestWebhook(request, env);
     }
+    if (pathname === "/api/settings/test-backup-email" && request.method === "POST") {
+      return await handleTestBackupEmail(request, env);
+    }
     if (pathname === "/api/settings/check-secret" && request.method === "POST") {
       return await handleCheckSecret(request, env);
     }
@@ -320,30 +334,24 @@ async function hmacSha256Hex(secret, data) {
   return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ---------- Webhook 测试 ----------
+// ---------- 主渠道 Webhook 测试 ----------
 async function handleTestWebhook(request, env) {
   if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
   try {
     // 测试与真实告警使用同一份"已保存"设置：统一从数据库读取，不依赖前端表单状态
-    const { channel: alertChannel, target: alertTarget, template: alertTemplate, emailFrom: alertEmailFrom } = await getAlertConfig(env);
+    const { channel: alertChannel, target: alertTarget, template: alertTemplate } = await getAlertConfig(env);
     
     if (!alertTarget) {
       return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
     }
-    // 邮件渠道：必须先绑定 EMAIL、填发件地址、收件地址含 @
-    if (alertChannel === 'email') {
-      if (!env.EMAIL) return Response.json({ success: false, errorCode: "errEmailNotBound" }, { status: 500 });
-      if (!alertEmailFrom) return Response.json({ success: false, errorCode: "errMissingEmailFrom" }, { status: 400 });
-      if (!alertTarget.includes('@')) return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
-    }
-    // 只有完整 URL 类型才校验 http 开头；钉钉填 access_token 不带 http、serverchan 填 sendkey 也不带
+    // 完整 URL 类型校验 http 开头；钉钉填 access_token 不带 http、serverchan 填 sendkey 也不带
     if (["slack","discord","feishu","custom"].includes(alertChannel) && !alertTarget.startsWith("http")) {
       return Response.json({ success: false, errorCode: "errInvalidWebhook" }, { status: 400 });
     }
 
     const testMsg = "✅ This is a test message from GitHub Backup Worker. / 这是一条来自 GitHub Backup Worker 的测试消息。";
     const testTitle = "✅ Test / 测试成功";
-    const sendResult = await sendAlertNotification(env, alertChannel, alertTarget, alertTemplate, alertEmailFrom, testMsg, testTitle);
+    const sendResult = await sendAlertNotification(env, alertChannel, alertTarget, alertTemplate, testMsg, testTitle);
 
     if (sendResult.ok) {
       return Response.json({ success: true });
@@ -352,6 +360,27 @@ async function handleTestWebhook(request, env) {
     }
   } catch (e) {
     return Response.json({ success: false, errorCode: "errWebhookNetwork", params: { msg: e.message } }, { status: 500 });
+  }
+}
+
+// ---------- 灾备邮箱测试 ----------
+async function handleTestBackupEmail(request, env) {
+  if (!isAuthed(request, env)) return Response.json({ success: false, errorCode: "errUnauthorized" }, { status: 401 });
+  try {
+    const { enabled, from, to } = await getBackupEmailConfig(env);
+    if (!enabled) return Response.json({ success: false, errorCode: "errBackupEmailDisabled" }, { status: 400 });
+    if (!from) return Response.json({ success: false, errorCode: "errMissingEmailFrom" }, { status: 400 });
+    if (!to) return Response.json({ success: false, errorCode: "errMissingEmailTo" }, { status: 400 });
+    if (!from.includes('@')) return Response.json({ success: false, errorCode: "errInvalidEmailFrom" }, { status: 400 });
+    if (!to.includes('@')) return Response.json({ success: false, errorCode: "errInvalidEmailTo" }, { status: 400 });
+
+    const testMsg = "✅ This is a backup email test from GitHub Backup Worker. / 这是一条来自 GitHub Backup Worker 的灾备邮箱测试消息。";
+    const testTitle = "✅ Backup Email Test / 灾备邮箱测试成功";
+    const sendResult = await sendBackupEmail(env, from, to, testMsg, testTitle);
+    if (sendResult.ok) return Response.json({ success: true });
+    return Response.json({ success: false, errorCode: "errEmailSendFailed", params: { status: sendResult.status, text: sendResult.text } }, { status: 500 });
+  } catch (e) {
+    return Response.json({ success: false, errorCode: "errEmailNetwork", params: { msg: e.message } }, { status: 500 });
   }
 }
 
@@ -934,22 +963,38 @@ async function performBackup(env, owner, repoName, branch, cloneUrl, tokenOverri
     status = "error"; 
     errorMsg = e.message;
     
-    // 发送失败通知（按用户显式选择的渠道）
+    // 发送失败通知：主渠道和灾备邮箱独立判断，都配置就都发送
     try {
-      const { channel, target, template: tpl, emailFrom } = await getAlertConfig(env);
-      // 邮件渠道额外要求发件地址，其他渠道要求目标（webhook URL 或 token）非空
-      const canSend = (channel === 'email')
-        ? (target.includes('@') && emailFrom && emailFrom.includes('@'))
-        : !!target;
-      if (canSend) {
-        const msg = `🚨 [GitHub 灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`;
-        const title = "🚨 GitHub灾备告警";
-        await sendAlertNotification(env, channel, target, tpl, emailFrom, msg, title);
-      } else {
-        console.warn("[alert skipped] incomplete notification config, channel=" + channel + " hasTarget=" + !!target + " hasEmailFrom=" + !!emailFrom);
+      const msg = `🚨 [GitHub 灾备告警]\n仓库：${repoFullName}\n分支：${branch}\n错误：${errorMsg}`;
+      const title = "🚨 GitHub灾备告警";
+      
+      // 1. 主渠道发送（钉钉/Server酱/Slack/Discord/飞书/自定义）
+      try {
+        const { channel, target, template: tpl } = await getAlertConfig(env);
+        const canSendMain = !!target && (["slack","discord","feishu","custom"].includes(channel) ? target.startsWith('http') : true);
+        if (canSendMain) {
+          await sendAlertNotification(env, channel, target, tpl, msg, title);
+        } else {
+          console.warn("[main alert skipped] incomplete main notification config, channel=" + channel + " hasTarget=" + !!target);
+        }
+      } catch (mainAlertError) {
+        console.error("发送主渠道告警失败，不影响备份主流程:", mainAlertError);
+      }
+      
+      // 2. 灾备邮箱发送（独立配置，与主渠道互不影响）
+      try {
+        const { enabled: emailEnabled, from: emailFrom, to: emailTo } = await getBackupEmailConfig(env);
+        const canSendEmail = emailEnabled && emailFrom && emailFrom.includes('@') && emailTo && emailTo.includes('@');
+        if (canSendEmail) {
+          await sendBackupEmail(env, emailFrom, emailTo, msg, title);
+        } else {
+          console.warn("[backup email skipped] incomplete backup email config, enabled=" + emailEnabled + " hasFrom=" + !!emailFrom + " hasTo=" + !!emailTo);
+        }
+      } catch (emailAlertError) {
+        console.error("发送灾备邮箱告警失败，不影响备份主流程:", emailAlertError);
       }
     } catch (alertError) {
-      console.error("发送告警失败，不影响备份主流程:", alertError);
+      console.error("告警发送整体异常，不影响备份主流程:", alertError);
     }
   } finally {
     try {
@@ -1241,7 +1286,6 @@ function adminPageHtml(dict) {
           <option value="slack" data-i18n="channelSlack"></option>
           <option value="discord" data-i18n="channelDiscord"></option>
           <option value="feishu" data-i18n="channelFeishu"></option>
-          <option value="email" data-i18n="channelEmail"></option>
           <option value="custom" data-i18n="channelCustom"></option>
         </select>
         <input id="alertWebhook" type="text" data-i18n-placeholder="alertWebhookPlaceholder" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; flex: 1;" />
@@ -1256,14 +1300,23 @@ function adminPageHtml(dict) {
       <textarea id="alertTemplate" rows="2" data-i18n-placeholder="customTemplatePlaceholder" style="width: 100%; padding: 6px; border: 1px solid #ccc; border-radius: 4px; font-family: monospace; box-sizing: border-box;"></textarea>
     </div>
 
-    <!-- 邮件发件地址区（仅 channel=email 时显示） -->
-    <div id="emailFromRow" style="display:none; margin-top: 6px; width: 100%;">
-      <span id="emailFromHint" data-i18n="emailFromHint" style="font-size: 12px; color: #666; display:block; margin-bottom:4px;"></span>
-      <input id="alertEmailFrom" type="text" data-i18n-placeholder="emailFromPlaceholder" style="width: 100%; padding: 6px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;" />
+    <!-- 提示语（系统设置区下方、灾备通知邮箱上方） -->
+    <span id="settingsHint" data-i18n="settingsHint" style="font-size: 12px; color: #666; width: 100%; line-height: 1.6;"></span>
+
+    <!-- 灾备通知邮箱（独立设置，与主渠道互不影响） -->
+    <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #e5e7eb; width: 100%;">
+      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+        <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
+          <input type="checkbox" id="alertEmailEnabled" />
+          <span id="backupEmailTitle" data-i18n="backupEmailTitle" style="font-weight: 500;"></span>
+        </label>
+        <input id="alertEmailFrom" type="text" data-i18n-placeholder="emailFromPlaceholder" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 180px;" />
+        <input id="alertEmailTo" type="text" data-i18n-placeholder="emailToPlaceholder" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; flex: 1; min-width: 200px;" />
+        <button type="button" onclick="testBackupEmail(this)" style="padding: 4px 10px; background: #6c757d; color: #fff; border: none; border-radius: 4px; cursor: pointer; white-space: nowrap;" data-i18n="testBackupEmail">测试邮箱</button>
+      </div>
+      <span id="backupEmailHint" data-i18n="backupEmailHint" style="font-size: 12px; color: #666; display:block; margin-top:4px;"></span>
     </div>
 
-    <!-- 第三行：提示语 -->
-    <span id="settingsHint" data-i18n="settingsHint" style="font-size: 12px; color: #666; width: 100%;"></span>
   </div>
 
   <!-- 多组织 Token 配置区 -->
@@ -1431,7 +1484,6 @@ function adminPageHtml(dict) {
     function toggleCustomTemplate() {
       const ch = document.getElementById('alertChannel').value;
       const row = document.getElementById('customTemplateRow');
-      const emailRow = document.getElementById('emailFromRow');
       const hintInput = document.getElementById('alertWebhook');
       const hintMap = {
         dingtalk: 'alertDingtalkHint',
@@ -1439,7 +1491,6 @@ function adminPageHtml(dict) {
         slack: 'alertSlackHint',
         discord: 'alertDiscordHint',
         feishu: 'alertFeishuHint',
-        email: 'alertEmailHint',
         custom: 'alertCustomHint'
       };
       const placeholderMap = {
@@ -1448,56 +1499,59 @@ function adminPageHtml(dict) {
         slack: 'alertPlaceholderSlack',
         discord: 'alertPlaceholderDiscord',
         feishu: 'alertPlaceholderFeishu',
-        email: 'alertPlaceholderEmail',
         custom: 'alertPlaceholderCustom'
       };
       row.style.display = ch === 'custom' ? 'block' : 'none';
-      emailRow.style.display = ch === 'email' ? 'block' : 'none';
       if (hintMap[ch]) hintInput.placeholder = t(hintMap[ch]);
       else hintInput.placeholder = t(placeholderMap[ch] || 'alertWebhookPlaceholder');
     }
 
     async function testWebhook(btn) {
-      const channel = document.getElementById('alertChannel').value;
-      const target = document.getElementById('alertWebhook').value.trim();
-      const template = document.getElementById('alertTemplate').value;
-      const emailFrom = document.getElementById('alertEmailFrom').value.trim();
-      if (!target) return alert(t('inputValidWebhook'));
-      if (channel === 'email' && !emailFrom) return alert(t('errMissingEmailFrom'));
+      // 测试前先保存当前设置，保证测试用的是最新配置，同时避免"改了配置没保存就测试"的不一致
+      await saveSettings(false);
       
       const originalText = btn.textContent;
-      btn.disabled = true; btn.textContent = t('sending') || '发送中...';
-      
+      btn.disabled = true;
+      btn.textContent = t('sending');
       try {
-        // 先保存面板上的通知配置，使测试与真实告警使用同一份"已保存设置"
-        const saveRes = await fetch('/api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ alert_channel: channel, alert_webhook: target, alert_template: template, alert_email_from: emailFrom })
-        });
-        const saveData = await saveRes.json();
-        if (!saveData.success) {
-          const saveErr = saveData.errorCode ? t(saveData.errorCode, saveData.params || {}) : (saveData.message || t('unknownError'));
-          alert(t('webhookTestFailed') + "\\n" + saveErr);
-          return;
-        }
-        // 再触发测试：后端从数据库读取已保存配置发送，不依赖前端表单
-        const res = await fetch('/api/settings/test-webhook', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({})
-        });
-        const result = await res.json();
-        if (result.success) {
-          alert(t('webhookTestSuccess', { url: channel === 'email' ? target : target }));
+        // 测试接口现在从数据库读取已保存的配置，前端无需传参
+        const res = await fetch('/api/settings/test-webhook', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          alert(t('webhookTestSuccess'));
         } else {
-          const errMsg = result.errorCode ? t(result.errorCode, result.params || {}) : (result.message || t('unknownError'));
-          alert(t('webhookTestFailed') + "\\n" + errMsg);
+          const params = data.params || {};
+          alert(t(data.errorCode || 'webhookTestFailed', params));
         }
-      } catch (e) {
-        alert(t('webhookTestFailed') + "\\n" + e.message);
+      } catch(e) {
+        alert(t('webhookTestFailed') + e.message);
       } finally {
-        btn.disabled = false; btn.textContent = originalText;
+        btn.disabled = false;
+        btn.textContent = originalText;
+      }
+    }
+
+    async function testBackupEmail(btn) {
+      // 测试前先保存当前设置，保证测试用的是最新配置
+      await saveSettings(false);
+      
+      const originalText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = t('sending');
+      try {
+        const res = await fetch('/api/settings/test-backup-email', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          alert(t('backupEmailTestSuccess'));
+        } else {
+          const params = data.params || {};
+          alert(t(data.errorCode || 'backupEmailTestFailed', params));
+        }
+      } catch(e) {
+        alert(t('backupEmailTestFailed') + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = originalText;
       }
     }
 
@@ -1575,16 +1629,39 @@ function adminPageHtml(dict) {
           if (data.settings.worm_lock_days !== undefined) document.getElementById('lockDays').value = data.settings.worm_lock_days;
           if (data.settings.alert_webhook !== undefined) document.getElementById('alertWebhook').value = data.settings.alert_webhook;
           if (data.settings.alert_channel !== undefined) {
-            document.getElementById('alertChannel').value = data.settings.alert_channel;
+            const ch = data.settings.alert_channel;
+            const chSelect = document.getElementById('alertChannel');
+            chSelect.value = ch;
+            // 显式设置对应option的selected属性，避免浏览器默认选中第一个
+            for (let i = 0; i < chSelect.options.length; i++) {
+              chSelect.options[i].selected = (chSelect.options[i].value === ch);
+            }
+            // 若value仍未生效（浏览器渲染延迟），通过selectedIndex兜底
+            if (chSelect.value !== ch) {
+              for (let i = 0; i < chSelect.options.length; i++) {
+                if (chSelect.options[i].value === ch) {
+                  chSelect.selectedIndex = i;
+                  break;
+                }
+              }
+            }
           } else {
             document.getElementById('alertChannel').value = 'dingtalk';
           }
           if (data.settings.alert_template !== undefined) {
             document.getElementById('alertTemplate').value = data.settings.alert_template;
           }
+          // 灾备邮箱配置回显
+          if (data.settings.alert_email_enabled !== undefined) {
+            document.getElementById('alertEmailEnabled').checked = data.settings.alert_email_enabled === 'true';
+          }
           if (data.settings.alert_email_from !== undefined) {
             document.getElementById('alertEmailFrom').value = data.settings.alert_email_from;
           }
+          if (data.settings.alert_email_to !== undefined) {
+            document.getElementById('alertEmailTo').value = data.settings.alert_email_to;
+          }
+          // 下拉框渠道值设置完成后，再切换模板显示状态，确保UI匹配当前渠道
           toggleCustomTemplate();
           
           if (data.settings.org_token_map) {
@@ -1614,7 +1691,9 @@ function adminPageHtml(dict) {
       const alertWebhookVal = document.getElementById('alertWebhook').value.trim();
       const alertChannelVal = document.getElementById('alertChannel').value;
       const alertTemplateVal = document.getElementById('alertTemplate').value;
+      const alertEmailEnabledVal = document.getElementById('alertEmailEnabled').checked;
       const alertEmailFromVal = document.getElementById('alertEmailFrom').value.trim();
+      const alertEmailToVal = document.getElementById('alertEmailTo').value.trim();
       
       const newRetainCount = parseInt(retainCountVal, 10);
       const newFailedRetainCount = parseInt(failedRetainCountVal, 10);
@@ -1678,7 +1757,9 @@ function adminPageHtml(dict) {
             alert_channel: alertChannelVal,
             alert_webhook: alertWebhookVal,
             alert_template: alertTemplateVal,
-            alert_email_from: alertEmailFromVal
+            alert_email_enabled: alertEmailEnabledVal,
+            alert_email_from: alertEmailFromVal,
+            alert_email_to: alertEmailToVal
           })
         });
         const saveResult = await saveRes.json();
@@ -1800,7 +1881,9 @@ function adminPageHtml(dict) {
                 alert_channel: document.getElementById('alertChannel').value,
                 alert_webhook: document.getElementById('alertWebhook').value.trim(),
                 alert_template: document.getElementById('alertTemplate').value,
-                alert_email_from: document.getElementById('alertEmailFrom').value.trim()
+                alert_email_enabled: document.getElementById('alertEmailEnabled').checked,
+                alert_email_from: document.getElementById('alertEmailFrom').value.trim(),
+                alert_email_to: document.getElementById('alertEmailTo').value.trim()
               })
             });
             await fetch('/api/settings/check-space', { method: 'POST' });
@@ -2162,7 +2245,9 @@ async function handleGetSettings(request, env) {
     if (settings.alert_channel === undefined) settings.alert_channel = "dingtalk";
     if (settings.alert_webhook === undefined) settings.alert_webhook = "";
     if (settings.alert_template === undefined) settings.alert_template = "";
+    if (settings.alert_email_enabled === undefined) settings.alert_email_enabled = "false";
     if (settings.alert_email_from === undefined) settings.alert_email_from = "";
+    if (settings.alert_email_to === undefined) settings.alert_email_to = "";
     return Response.json({ success: true, settings });
   } catch (e) { return Response.json({ success: false, message: e.message }, { status: 500 }); }
 }
@@ -2206,11 +2291,19 @@ async function handleSaveSettings(request, env) {
         await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_channel', ?)").bind(ch).run();
       }
     }
+    if (body.alert_template !== undefined) {
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_template', ?)").bind(body.alert_template.toString()).run();
+    }
+    // 灾备邮箱配置保存
+    if (body.alert_email_enabled !== undefined) {
+      const enabled = body.alert_email_enabled === true || body.alert_email_enabled === 'true' ? 'true' : 'false';
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_email_enabled', ?)").bind(enabled).run();
+    }
     if (body.alert_email_from !== undefined) {
       await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_email_from', ?)").bind(body.alert_email_from.toString()).run();
     }
-    if (body.alert_template !== undefined) {
-      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_template', ?)").bind(body.alert_template.toString()).run();
+    if (body.alert_email_to !== undefined) {
+      await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_email_to', ?)").bind(body.alert_email_to.toString()).run();
     }
     if (body.org_token_map !== undefined) {
       try {

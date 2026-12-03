@@ -16,6 +16,10 @@ A serverless automatic backup solution for GitHub repositories. Each push trigge
 - **Failure notifications (dual-channel)**: the primary channel supports DingTalk, ServerChan/PushPlus, Slack, Discord, and Feishu, and **Custom** targets any Webhook (including a self-hosted relay Worker, n8n, etc.). A separate **Backup Email** channel serves as an independent second path, so notifications have a backup of their own — if both are configured, alerts are sent to both. One-click test available for each.
 - **Storage circuit breaker**: when R2 usage exceeds the limit, redundant old backups are cleaned automatically first; if still insufficient, backups are paused and a warning is shown on the page.
 
+## Admin Panel Preview
+
+![Admin panel (English)](admin_web_EN.png)
+
 ## Prerequisites
 
 - A Cloudflare account (the free tier is enough; upgrade to a paid plan for more storage or longer execution time)

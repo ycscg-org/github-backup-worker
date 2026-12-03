@@ -28,6 +28,15 @@ name = "EMAIL"
 pattern = "fkgit.ai99cn.com" # 替换为你的自定义域名，否则会报错 / Replace with your custom domain, otherwise the deploy will fail
 custom_domain = true
 
+# ───────── 静态资源目录 Static assets ─────────
+# 目录内的文件随部署一起上传，请求命中时由边缘直接返回、不执行 Worker；
+# Files in this directory are uploaded with each deploy and served directly from the edge when matched, without invoking the Worker.
+# 缓存时长在 public/_headers 中设置（logo 已设为 1 年）。
+# Cache duration is configured in public/_headers (logo: 1 year).
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
 # 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 # Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]

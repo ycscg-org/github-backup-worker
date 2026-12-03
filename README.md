@@ -13,14 +13,14 @@
 - **多 Token 绑定**：可为不同账号 / 组织绑定各自的 Token，适配跨账号、跨组织备份。
 - **灾备锁定（WORM）**：备份可设置锁定天数（0–30），锁定期内禁止删除，自动清理也会跳过。
 - **自动巡检与补备**：一键扫描全部备份记录，发现 R2 文件丢失会自动重试备份，并清理无效记录。
-- **故障通知**：备份失败时推送到内置的钉钉 / Server酱 / Slack / Discord / 飞书 / 电子邮箱渠道；选「自定义」可对接任意 Webhook（包括自建转发 Worker、n8n 等），支持一键测试。
+- **故障通知（双通道）**：主渠道支持钉钉 / Server酱 / Slack / Discord / 飞书，选「自定义」可对接任意 Webhook（包括自建转发 Worker、n8n 等）；另设独立的「灾备通知邮箱」作为第二通道，两路相互独立，都配置时同时发送，让通知本身也有一份备份。均支持一键测试。
 - **空间熔断保护**：R2 占用超过上限时先自动清理冗余旧备份，仍不足则暂停备份并在页面告警。
 
 ## 前置条件
 
 - Cloudflare 账号（免费额度即可；如需更大存储或更长执行时间，可升级付费计划）
 - Node.js 18+
-- （可选）GitHub Fine-grained Token：**仅在需要备份私有仓库、全量备份组织或避免单小时 API 限流时才需要配置**。只备份公开仓库无需 Token。
+- （可选）GitHub Fine-grained Token：**仅在需要备份私有仓库、或避免单小时 API 限流时才需要配置**。只备份公开仓库无需 Token。
 
 ## 部署步骤
 
@@ -62,8 +62,8 @@ main = "src/index.js"
 # 升级此项等于一次运行时升级，请单独提交并回归测试备份、下载、通知、面板四项功能。
 compatibility_date = "2026-11-30"
 
-# 开启故障通知发送到邮箱功能
-# EMAIL 是绑定名（对应代码中的 env.EMAIL），不是邮箱地址，请勿修改；发件地址在管理面板中填写。
+# 开启灾备通知邮箱的发送能力（发件地址在管理面板中填写）
+# EMAIL 是绑定名（对应代码中的 env.EMAIL），不是邮箱地址，请勿修改。
 [[send_email]]
 name = "EMAIL"
 
@@ -74,12 +74,20 @@ name = "EMAIL"
 #preview_urls = false
 
 # ──────────────── 自定义域名设置 ────────────────
+# 方式：Custom Domain，部署时由 Cloudflare 自动为该 Worker 创建
+# 代理（橙色云）DNS 记录并签发证书，不需要先去 DNS 里手动添加记录。
 # 前置条件：你的自定义主域名已托管在 Cloudflare 账号。
-# 方式：Custom Domain，部署时由 Cloudflare 自动为该 Worker 创建代理（橙色云）DNS 记录并签发证书，不需要先去 DNS 里手动添加记录。
-# 注意：若你没有自定义域名、或只想通过 Cloudflare 提供的默认免费 *.workers.dev  地址访问（中国大陆网络下常无法访问，境外正常），把下面三行注释掉即可。
+# 注意：若你没有自定义域名、或只想通过 Cloudflare 提供的默认免费 *.workers.dev
+# 地址访问（中国大陆网络下常无法访问，境外正常），把下面三行注释掉即可。
 [[routes]]
 pattern = "fkgit.ai99cn.com"   # 替换为你的自定义域名，否则会报错
 custom_domain = true
+
+# 静态资源目录：目录内文件随部署一起上传，命中时由边缘直接返回、不执行 Worker；
+# 缓存时长在 public/_headers 中配置（logo 已设为 1 年）。
+[assets]
+directory = "./public"
+binding = "ASSETS"
 
 # 绑定 D1 数据库：控制台 D1 → 你的数据库页面可看到 Database ID
 [[d1_databases]]
@@ -90,7 +98,7 @@ database_id = "66666f4a-d0f9-486d-8541-137199dd8468"   # 替换为你的 D1 Data
 # 绑定 R2 存储桶：填写你创建的桶名
 [[r2_buckets]]
 binding = "BUCKET"
-bucket_name = "github-backup-bucket"   # 替换为你的 R2 Bucket Name
+bucket_name = "github-backup-bucket"   # 替换为你在第 3 步创建的桶名
 
 # 绑定 KV 命名空间：控制台 Workers & Pages → KV 可看到 Namespace ID
 [[kv_namespaces]]
@@ -105,6 +113,7 @@ id = "7109ce428e324caa821c8bd2722a236b"   # 替换为你自己创建的 KV 命�
 - **`bucket_name`**：执行 `npx wrangler r2 bucket list`，填入你创建的桶名。
 - **`id`（KV）**：填入 `kv namespace create` 输出的 ID。
 - **`routes`（自定义域名）**：把 `pattern` 改成你自己的「子域名 + 主域名」（Custom Domain 写法**不带 `/*`**），部署时 Cloudflare 会自动创建并托管该主机名的代理 DNS 记录、签发证书，无需在控制台手动绑定。若该主机名上已有旧的 A / AAAA / CNAME 记录，或 Worker → Settings → Domains & Routes 里留有同名路由，需先删除，否则部署报 `already has externally managed DNS records`（code 100117）。没有自定义域名就注释掉这三行，用 `*.workers.dev` 地址访问。
+- **`[assets]`（静态资源）**：仓库已附带 `public/` 目录（含页面 logo 与 `_headers`），保持默认即可。目录内文件随部署上传，命中时由边缘直接返回、不执行 Worker，缓存时长由 `_headers` 控制（logo 为 1 年）。**缺少 `public/` 目录会导致部署报错**；若不需要静态 logo，可连同本段一起删除。
 
 > Secret 与各组织的 Token 都在第 6 步配置，本文件不需要 `[vars]`。
 
@@ -176,7 +185,7 @@ npx wrangler secret put GITHUB_TOKEN_USER_A     # 粘贴上一步生成的 githu
 打开管理面板的「GitHub Token 绑定配置」，一行一条填写「账号 / 组织名 = Secret 键名」，点「保存绑定配置」生效：
 
 ```text
-ycscg = GITHUB_TOKEN_USER_A
+ycscg-org = GITHUB_TOKEN_USER_A
 other-org = GITHUB_TOKEN_ORG_A
 ```
 
@@ -230,12 +239,12 @@ npx wrangler deploy
   - 「空间不足时最少保留备份」：空间不足触发自动清理时，每个（仓库、分支）至少保留的份数，默认等于「最多保留」值。等于上限时不会自动删除任何备份（宁可熔断），调小后才允许删到该数量。
   - 「失败记录最多保留」：每个（仓库、分支）保留的失败记录条数，默认 10，范围 0–100；设为 0 会清空全部历史失败记录。
   - 「灾备锁定天数」：备份文件锁定天数，0 表示不锁，最大 30。锁定期内的备份无法删除，也不会被自动清理。
-  - 「故障通知」：备份失败时的通知渠道，下拉选择后填写目标并点「测试」验证，留空则不通知。支持的渠道：
+  - 「故障通知」：备份失败时的通知渠道，下拉选择后填写目标并点「测试」验证（点「测试」会先自动保存当前设置），留空则不通知。支持的渠道：
     - **钉钉**：目标填机器人的 `access_token`（地址 `access_token=` 后面的部分）。
     - **Server酱 / PushPlus**：目标填 SendKey。
     - **Slack / Discord / 飞书**：目标填完整 Webhook URL。
-    - **电子邮箱**：需要你自己的域名已托管在 Cloudflare，并为其接入「电子邮件发送」服务（该服务负责发信，与收信用的「电子邮件路由」是两项独立服务）；`wrangler.toml` 里需有 `send_email` 绑定（见下方）。发件地址填该域名下的任意地址（如 `alert@yourdomain.com`，无需在 Cloudflare 单独创建此邮箱）；收件地址只能填已在 Cloudflare 账号中**验证通过的目标邮箱**（免费计划限制），多个用逗号分隔。
     - **自定义**：填完整 URL 与 Content-Type，body 模板支持 `{{message}}`、`{{title}}` 占位符；可用于对接自建转发 Worker、n8n / Make / Zapier、其它邮件服务 API 等。
+  - 「灾备通知邮箱」：与主渠道相互独立的第二通道，用来给故障通知本身做备份。含独立的启用开关、发件地址、收件地址，以及独立的「测试」「保存」按钮，这两个按钮只作用于邮箱设置，不会牵动系统设置区。主渠道与灾备邮箱各自判断：都配置则同时发送，只配置其中一个就只发那一个。配置方法见下方「启用灾备通知邮箱」。
 - **日志列表**：失败记录置顶显示；成功记录可「下载」或「删除」，失败记录可「重试」或「删除」。
 
 ## Secret 一览
@@ -248,9 +257,9 @@ npx wrangler deploy
 
 - 组织与 Token 的绑定关系保存在管理面板（D1 的 `settings` 表），不写在 `wrangler.toml` 中。
 
-### 启用邮箱通知（可选）
+### 启用灾备通知邮箱（可选）
 
-若选择「电子邮箱」渠道，需额外做两步配置（仅用钉钉/Slack/Server酱等 Webhook 渠道可跳过）：
+「灾备通知邮箱」是独立于主渠道的第二通道，需额外做两步配置（仅用钉钉/Slack/Server酱等 Webhook 渠道可跳过）：
 
 1. **确认 `wrangler.toml` 中已有发信绑定**（仓库默认已包含，无需改动；`name = "EMAIL"` 是绑定名，对应代码里的 `env.EMAIL`，不是发件地址）：
 
@@ -267,7 +276,7 @@ npx wrangler deploy
 
    > 若你部署的 Worker 版本**已经带上了** `send_email` 绑定，接入发信域名后**无需再次部署**即可发信；只有绑定是这次新加的，才需要执行一次 `npx wrangler deploy`。
 
-3. **面板配置**：在管理面板通知设置中选「电子邮箱」，发件地址填该域名下的任意地址（如 `alert@yourdomain.com`，无需在 Cloudflare 额外创建此邮箱），收件地址填你已验证的目标邮箱，多个用逗号分隔。
+3. **面板配置**：在管理面板的「灾备通知邮箱」区勾选启用，发件地址填该域名下的任意地址（如 `alert@yourdomain.com`，无需在 Cloudflare 额外创建此邮箱），收件地址填你已验证的目标邮箱（多个用逗号分隔），点「测试」验证或点「保存」生效。
 
 **免费计划限制**：Workers Free 只能发往账号内已验证的目标地址，免费且不计配额；要发给任意未验证地址需升级 Workers Paid。
 
@@ -277,6 +286,7 @@ npx wrangler deploy
 - 无定时全量备份（仅 Webhook 触发；如需定时，需自行实现 `scheduled` 处理器）。
 - Worker 单次请求有 CPU 时长上限，超大仓库可能超时。
 - 备份是 GitHub 提供的 tarball 快照，非完整 Git 仓库（无 `.git` 历史，也没有 tag）。
+- tarball 快照不含 Git LFS 的实体文件（只留下 LFS 指针文本）与子模块内容（子模块目录为空），这两类数据需另行备份。
 
 ## 免费额度与安全加固
 

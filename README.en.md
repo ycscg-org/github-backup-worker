@@ -13,7 +13,7 @@ A serverless automatic backup solution for GitHub repositories. Each push trigge
 - **Multi-token binding**: bind a separate token to each account / organization, covering cross-account and cross-organization backups.
 - **WORM lock (disaster recovery)**: each backup can be locked for 0–30 days; locked backups cannot be deleted and are skipped by automatic cleanup.
 - **Automated audit and re-backup**: one click scans all backup records; if an R2 file is missing it re-runs the backup automatically and prunes invalid records.
-- **Failure notifications**: pushes failures to built-in DingTalk, ServerChan/PushPlus, Slack, Discord, Feishu, or Email channels; pick **Custom** to target any Webhook (including a self-hosted relay Worker, n8n, etc.). One-click test available.
+- **Failure notifications (dual-channel)**: the primary channel supports DingTalk, ServerChan/PushPlus, Slack, Discord, and Feishu, and **Custom** targets any Webhook (including a self-hosted relay Worker, n8n, etc.). A separate **Backup Email** channel serves as an independent second path, so notifications have a backup of their own — if both are configured, alerts are sent to both. One-click test available for each.
 - **Storage circuit breaker**: when R2 usage exceeds the limit, redundant old backups are cleaned automatically first; if still insufficient, backups are paused and a warning is shown on the page.
 
 ## Prerequisites
@@ -63,8 +63,8 @@ main = "src/index.js"
 # backup, download, notifications, and the admin panel.
 compatibility_date = "2026-11-30"
 
-# Enable sending failure notifications to email.
-# EMAIL is the binding name (i.e. env.EMAIL in code), not an email address — leave it as is; set the sender address in the admin panel.
+# Enable outbound email for the backup email channel (the sender address is set in the admin panel).
+# EMAIL is the binding name (i.e. env.EMAIL in code), not an email address — leave it as is.
 [[send_email]]
 name = "EMAIL"
 
@@ -76,12 +76,21 @@ name = "EMAIL"
 #preview_urls = false
 
 # ──────────────── Custom domain ────────────────
+# Method: Custom Domain. On deploy, Cloudflare automatically creates the proxied
+# (orange-cloud) DNS record for this Worker and issues the certificate — no manual DNS record
 # is needed. Prerequisite: your custom apex domain is already hosted in your Cloudflare account.
-# Method: Custom Domain. On deploy, Cloudflare automatically creates the proxied (orange-cloud) DNS record for this Worker and issues the certificate — no manual DNS record
-# Note: if you have no custom domain, or you only want to use the free default *.workers.dev address (often unreachable from mainland China, fine outside), comment out the three lines below.
+# Note: if you have no custom domain, or you only want to use the free default *.workers.dev
+# address (often unreachable from mainland China, fine outside), comment out the three lines below.
 [[routes]]
 pattern = "fkgit.ai99cn.com"   # replace with your custom domain, otherwise the deploy will fail
 custom_domain = true
+
+# Static assets: files in this directory are uploaded with each deploy and served directly
+# from the edge when matched, without invoking the Worker. The cache duration is configured
+# in public/_headers (logo: 1 year).
+[assets]
+directory = "./public"
+binding = "ASSETS"
 
 # Bind the D1 database: the Database ID is shown on your database page under D1 in the dashboard.
 [[d1_databases]]
@@ -92,12 +101,12 @@ database_id = "66666f4a-d0f9-486d-8541-137199dd8468"   # replace with your D1 Da
 # Bind the R2 bucket: enter the bucket name you created.
 [[r2_buckets]]
 binding = "BUCKET"
-bucket_name = "github-backup-bucket"   # replace with your R2 Bucket Name
+bucket_name = "github-backup-bucket"   # replace with the bucket name you created in step 3
 
 # Bind the KV namespace: the Namespace ID is shown under Workers & Pages → KV in the dashboard.
 [[kv_namespaces]]
 binding = "KV"
-id = "7109ce428e324caa821c8bd2722a236b"   # replace with the KV Namespace ID you created
+id = "7109ce428ea324caa821c8bd2722a236b"   # replace with the KV Namespace ID you created
 
 ```
 
@@ -107,6 +116,7 @@ Item by item (all three binding names `DB`, `BUCKET`, and `KV` must be kept as-i
 - **`bucket_name`**: run `npx wrangler r2 bucket list` and use the bucket name you created.
 - **`id` (KV)**: use the ID printed by `kv namespace create`.
 - **`routes` (custom domain)**: change `pattern` to your own "subdomain + root domain" (the Custom Domain form **has no `/*`**). On deploy, Cloudflare automatically creates and manages the proxied DNS record for that hostname and issues the certificate — no manual binding in the dashboard. If the hostname already has an old A / AAAA / CNAME record, or a same-named route under Worker → Settings → Domains & Routes, delete it first, or deployment fails with `already has externally managed DNS records` (code 100117). If you have no custom domain, comment out these three lines and use the `*.workers.dev` address.
+- **`[assets]` (static assets)**: the repo ships with a `public/` directory (the page logo plus `_headers`) — keep the default. Files in it are uploaded with each deploy and served directly from the edge when matched, without invoking the Worker; the cache duration is controlled by `_headers` (logo: 1 year). **A missing `public/` directory makes the deploy fail**; if you do not want the static logo, delete this block together with the directory.
 
 > Secrets and per-organization tokens are configured in step 6; this file needs no `[vars]`.
 
@@ -178,7 +188,7 @@ npx wrangler secret put GITHUB_TOKEN_USER_A     # paste the github_pat_xxx gener
 Open "GitHub Token Binding Config" in the admin panel and fill in one line per binding as "account / organization = Secret key name", then click "Save Bindings" to apply:
 
 ```text
-ycscg = GITHUB_TOKEN_USER_A
+ycscg-org = GITHUB_TOKEN_USER_A
 other-org = GITHUB_TOKEN_ORG_A
 ```
 
@@ -232,12 +242,12 @@ Visit the Worker root path and log in with `ADMIN_PASSWORD`. The top-right corne
   - "Minimum backups kept when space is low": the number kept per (repository, branch) at least, when low space triggers automatic cleanup; defaults to the "max backups kept" value. When it equals the cap, no backup is deleted automatically (it would rather trip the breaker); only after lowering it are deletions down to that count allowed.
   - "Max failed records kept": the number of failed records kept per (repository, branch), default 10, range 0–100. Setting it to 0 clears all historical failed records.
   - "WORM lock days": how many days backup files are locked; 0 means unlocked, maximum 30. Backups within the lock period cannot be deleted and are skipped by automatic cleanup.
-  - **Failure notification**: the channel used to notify about backup failures. Pick a channel from the dropdown, fill in the target, and click **Test** to verify. Leave empty to disable. Supported channels:
+  - **Failure notification**: the channel used to notify about backup failures. Pick a channel from the dropdown, fill in the target, and click **Test** to verify (clicking **Test** saves the current settings first). Leave empty to disable. Supported channels:
     - **DingTalk**: put only the `access_token` part (the string after `access_token=` in the webhook URL).
     - **ServerChan / PushPlus**: put your SendKey.
     - **Slack / Discord / Feishu**: put the full Webhook URL.
-    - **Email**: requires your domain to be hosted on Cloudflare and onboarded to **Email Sending** (this service handles outbound mail and is separate from Email Routing, which handles inbound mail); a `send_email` binding in `wrangler.toml` is also required (see below). The sender address can be any address under that domain (e.g. `alert@yourdomain.com` — you do not need to create this mailbox in Cloudflare); recipients can only be addresses **verified as destination addresses** in your Cloudflare account (free-plan restriction). Separate multiple recipients with commas.
     - **Custom**: provide a full URL, a Content-Type, and a body template with `{{message}}` / `{{title}}` placeholders; this works with self-hosted relay Workers, n8n / Make / Zapier, third-party mail APIs, etc.
+  - **Backup Email**: an independent second channel that backs up the notifications themselves. It has its own enable switch, sender address, and recipient address, plus its own **Test** and **Save** buttons that affect only the email settings and never touch the System Settings area. The main channel and the backup email are evaluated independently: if both are configured, alerts go to both; if only one is configured, only that one is used. See "Enabling backup email notifications" below.
 - **Log list**: failed records are pinned to the top; successful records can be "Downloaded" or "Deleted", failed records can be "Retried" or "Deleted".
 
 ## Secret Overview
@@ -250,9 +260,9 @@ Visit the Worker root path and log in with `ADMIN_PASSWORD`. The top-right corne
 
 - The binding between organizations and Tokens is stored in the admin panel (the D1 `settings` table), not in `wrangler.toml`.
 
-### Enabling email notifications (optional)
+### Enabling backup email notifications (optional)
 
-If you choose the **Email** channel, two extra steps are required (skip this if you only use Webhook channels such as DingTalk / Slack / ServerChan):
+The **Backup Email** channel is a second path independent of the main channel and requires two extra steps (skip this if you only use Webhook channels such as DingTalk / Slack / ServerChan):
 
 1. **Confirm the send_email binding in `wrangler.toml`** (already included by default — no change needed; `name = "EMAIL"` is the binding identifier, i.e. `env.EMAIL` in code, not the sender address):
 
@@ -269,7 +279,7 @@ If you choose the **Email** channel, two extra steps are required (skip this if 
 
    > If the Worker version you deployed **already includes** the `send_email` binding, no redeploy is needed after onboarding the sending domain; only a newly added binding requires running `npx wrangler deploy` once.
 
-3. **Configure in the panel**: in the notification settings of the admin panel, pick **Email**, set the sender address to any address under your domain (e.g. `alert@yourdomain.com` — you do not need to create this mailbox separately in Cloudflare), and set recipients to one or more of your verified addresses, separated by commas.
+3. **Configure in the panel**: in the **Backup Email** section of the admin panel, tick the enable switch, set the sender address to any address under your domain (e.g. `alert@yourdomain.com` — you do not need to create this mailbox separately in Cloudflare), and set recipients to one or more of your verified addresses (separated by commas). Click **Test** to verify or **Save** to apply.
 
 **Free-plan restriction**: Workers Free can only send to destination addresses verified under your account, for free and with no per-month cap; sending to arbitrary unverified addresses requires Workers Paid.
 
@@ -279,6 +289,7 @@ If you choose the **Email** channel, two extra steps are required (skip this if 
 - No scheduled full backup (Webhook-triggered only; implement a `scheduled` handler yourself if you need one).
 - A single Worker request has a CPU time limit, so very large repositories may time out.
 - Backups are tarball snapshots provided by GitHub, not full Git repositories (no `.git` history and no tags).
+- The tarball snapshot does not include Git LFS objects (only the LFS pointer text is kept) or submodule contents (submodule directories are empty); back these up separately.
 
 ## Free Tier and Security Hardening
 

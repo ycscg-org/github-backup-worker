@@ -1280,7 +1280,7 @@ function loginPageHtml(dict) {
         el.placeholder = t(key);
       });
       // 语言按钮文字和高亮统一处理
-      const langMap = { zh: '中文', en: 'EN' };
+      const langMap = { zh: '中文', en: 'English' };
       document.querySelectorAll('[data-lang-btn]').forEach(btn => {
         const btnLang = btn.getAttribute('data-lang-btn');
         btn.textContent = langMap[btnLang] || btnLang;
@@ -1408,13 +1408,13 @@ function adminPageHtml(dict) {
       
       <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
         <span id="retainCountLabel" data-i18n="retainCount"></span>
-        <input id="backupRetainCount" type="number" value="5" min="1" max="100" oninput="if(parseInt(this.value) < parseInt(document.getElementById('minRetainCount').value)) document.getElementById('minRetainCount').value = this.value;" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" />
+        <input id="backupRetainCount" type="number" value="5" min="2" max="100" oninput="if(parseInt(this.value) < parseInt(document.getElementById('minRetainCount').value)) document.getElementById('minRetainCount').value = this.value;" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" />
         <span id="backupsUnitLabel" data-i18n="backupsUnit"></span>
       </label>
       
       <label style="font-size: 13px; display:flex; align-items:center; gap:4px; white-space: nowrap;">
         <span id="minRetainCountLabel" data-i18n="minRetainCount"></span>
-        <input id="minRetainCount" type="number" value="5" min="1" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" oninput="syncMinRetain(this)" />
+        <input id="minRetainCount" type="number" value="5" min="2" max="100" style="padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; width: 50px;" oninput="syncMinRetain(this)" />
         <span id="minBackupsUnitLabel" data-i18n="backupsUnit"></span>
       </label>
       
@@ -1562,7 +1562,7 @@ function adminPageHtml(dict) {
         const key = el.getAttribute('data-i18n-placeholder');
         el.placeholder = t(key);
       });
-      const langMap = { zh: '中文', en: 'EN' };
+      const langMap = { zh: '中文', en: 'English' };
       document.querySelectorAll('[data-lang-btn]').forEach(btn => {
         const btnLang = btn.getAttribute('data-lang-btn');
         btn.textContent = langMap[btnLang] || btnLang;
